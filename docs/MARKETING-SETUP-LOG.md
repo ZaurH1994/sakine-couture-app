@@ -52,3 +52,19 @@ Actual rights are decided by the access token: ads permissions are read-only (`a
 | Competitor lookup | ✅ works by exact @username (tested on a public Baku rental salon) |
 | Ad history | ✅ lifetime spend, reach, clicks, conversations started; 3 campaigns |
 | Posting / ad changes | ⏸ not tested on purpose (read-only phase) |
+
+## Decisions — automatic Stories (Dec 8 2026)
+- Up to **5 stories per day**, reposted from existing posts and reels (photos and videos).
+- Times spread over the owner's real activity windows (Baku time), recalculated from data and story performance.
+  First measurement: followers online peak 18:00–23:00; clients write most at 21:00–23:00, then 11:00–12:00 and 17:00;
+  busiest DM days Saturday, Monday, Friday. Starting slots: 11:30 · 17:00 · 20:00 · 21:30 · 22:30.
+- Selection: best performance (reach, saves, shares) + dresses free in the coming days (from the app) + variety
+  (no repeat of a post within 14 days, no same dress twice a day, alternate photo types, sometimes rediscover older posts).
+- Approval: Telegram preview **15 minutes before** each story with a "Reject" button. **No action = posted automatically.**
+- Telegram bot: option **A** (commands and buttons, no AI API). Can switch to free-text questions later.
+- Photo stories tested OK (container created, not published). Reels need trimming to ≤60 s — to build and test.
+
+## Decisions — WhatsApp
+- Business number is on the WhatsApp Business app; no Windows companion.
+- Business is not officially registered → Meta business verification not possible now.
+- Owner chose: use a **third-party provider if free** (researching options).
