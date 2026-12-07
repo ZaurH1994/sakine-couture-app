@@ -30,8 +30,25 @@ Actual rights are decided by the access token: ads permissions are read-only (`a
 - [x] Page and Instagram linked in Business Suite
 - [ ] Remove former collaborator from People / ad account
 - [ ] Ad account verification (Meta alert)
-- [ ] Meta app created (Dashboard screenshot)
-- [ ] System user + read-only token, entered through a secure form (never in chat)
+- [x] Meta app **Sakine Couture Insights** created (Development mode), 8 use cases
+- [x] System user **sakine-couture-insights-bot**, token (never expires), stored only as a network secret
+      of the private cloud environment `sakine-couture-app` (never in chat or in this repo).
+      The owner chose to grant all permissions; they are used only after approval of each feature.
 - [ ] Instagram "Allow access to messages" = ON
 - [ ] Instagram "Download your information" export requested (JSON, all time)
-- [ ] Live API tests T1–T10
+- [x] Live API tests (read-only), Dec 8 2026 — see below
+
+## Live API test results (Dec 8 2026, read-only)
+| Test | Result |
+|---|---|
+| Token identity and permissions | ✅ bot recognised, 28 permissions granted |
+| Page + Instagram link | ✅ Page Sakineatelier ↔ @sakine_couture |
+| Profile | ✅ 2,242 followers, 41 posts |
+| Post / reel statistics | ✅ views, reach, likes, comments, saves, shares, watch time (reels), profile visits and follows (posts) |
+| Account statistics (28 days) | ✅ reach, views, profile views, accounts engaged, interactions, website clicks |
+| Audience | ✅ city, age, gender of followers |
+| Stories | ✅ readable while live (none live at test time) |
+| DMs | ✅ read access works via the Page key; at least 1,000 conversations back to Nov 2025. Only the most recent messages of each conversation are returned (Meta limit) |
+| Competitor lookup | ✅ works by exact @username (tested on a public Baku rental salon) |
+| Ad history | ✅ lifetime spend, reach, clicks, conversations started; 3 campaigns |
+| Posting / ad changes | ⏸ not tested on purpose (read-only phase) |
