@@ -1,0 +1,15 @@
+# Only the app itself is published as web pages. Everything else in the repo
+# (the server code, SETUP.md, ...) stays private.
+[build]
+  command = "mkdir -p dist && cp index.html favicon.ico dist/"
+  publish = "dist"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+# The app page must always be fresh (no stale copy after an update).
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"

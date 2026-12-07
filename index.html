@@ -2754,6 +2754,7 @@ function openSettings(){
     <button class="btn" onclick="exportData()">Сохранить в файл</button><div style="height:9px"></div>
     <label class="btn ghost" style="display:block">Восстановить из файла
       <input type="file" accept="application/json,.json" style="display:none" onchange="importData(this)"></label>
+    ${typeof Cloud !== 'undefined' ? Cloud.settingsHTML() : ''}
     <div class="sect"><h2>Для сообщений клиенткам</h2></div>
     <div class="field"><label>Адрес</label>
       <textarea id="st_addr" onchange="S.settings.address=this.value.trim()||ADDR_DEFAULT;save()">${esc(S.settings.address||ADDR_DEFAULT)}</textarea></div>
@@ -2876,12 +2877,243 @@ buildClients(S);                 /* здесь ckey/uid/TODAY уже сущес�
   }catch(e){}
   renderAll(); go('today');
 })();
-initPhotos().then(() => renderAll()).catch(() => renderAll());
+window.PHOTOS_READY = initPhotos().then(() => renderAll()).catch(() => renderAll());
 /* iOS может выгрузить приложение, пока открыт WhatsApp — пишем на диск заранее */
 document.addEventListener('visibilitychange', () => { if(document.hidden) save(); });
 window.addEventListener('pagehide', () => save());
 if('serviceWorker' in navigator)
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+</script>
+<script>
+/* ---------- 7. ОБЛАКО (Netlify) ----------
+   Копия всех данных (записи + все фото, включая удостоверения) в облаке.
+   - отправляется сама после каждого сохранения, в фоне, приложение не ждёт;
+   - нет интернета — ждёт и досылает, когда связь появится (и при следующем открытии);
+   - если данные на телефоне не прочитались (LOAD_FAILED) или пусты — облако не трогаем;
+   - каждая фотография отправляется один раз, дальше только список «какое фото где».
+   Ключи atelier.v2 и atelier-photos не меняются. */
+const Cloud = (() => {
+  const K_KEY = 'atelier.cloud.key', K_ST = 'atelier.cloud.status', K_SENT = 'atelier.cloud.sent';
+  const RETRY = [5, 15, 60, 300];                 /* секунды между попытками */
+  const lsGet = k => { try{ return localStorage.getItem(k); }catch(e){ return null; } };
+  const lsSet = (k, v) => { try{ if(v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); }catch(e){} };
+  const readJSON = (k, d) => { try{ return JSON.parse(lsGet(k)) || d; }catch(e){ return d; } };
+
+  let st = readJSON(K_ST, {});                    /* {lastOk, lastFp, state, msg, cloudAt} */
+  let sent = new Set(readJSON(K_SENT, []));       /* фото, которые облако уже получило */
+  let timer = null, running = false, again = false, fails = 0, ready = false, restoring = false;
+  const hashes = new Map();                       /* ключ фото -> {data, hash} */
+  const key = () => lsGet(K_KEY) || '';
+  const CAN = !!(self.crypto && crypto.subtle && self.fetch && self.TextEncoder);
+
+  function setState(state, msg, extra){
+    st = Object.assign({}, st, { state, msg: msg || '' }, extra || {});
+    lsSet(K_ST, JSON.stringify(st));
+    const el = document.getElementById('cloudStatus'); if(el) el.innerHTML = statusHTML();
+  }
+  async function sha(s){
+    const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+    return Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
+  }
+  async function photoHash(k, data){
+    const c = hashes.get(k);
+    if(c && c.data === data) return c.hash;
+    const h = await sha(data); hashes.set(k, { data, hash: h }); return h;
+  }
+  async function api(method, path, body, k){
+    const r = await fetch(path, { method, body, cache: 'no-store',
+      headers: Object.assign({ 'x-sakine-key': k || key() }, body ? { 'content-type': 'text/plain;charset=UTF-8' } : {}) });
+    let j = null; try{ j = await r.clone().json(); }catch(e){}
+    return { status: r.status, ok: r.ok, json: j, res: r };
+  }
+  const totalRecords = s => ['dresses','bookings','expenses','payments','fittings','clients']
+    .reduce((n, k) => n + (Array.isArray(s[k]) ? s[k].length : 0), 0);
+
+  /* отложенный запуск: не мешаем работе, собираем несколько сохранений в одно */
+  function mark(delay){
+    if(!key() || !CAN) return;
+    if(st.state === 'ok') setState('pending', '');      /* видно сразу, даже если приложение закроют */
+    clearTimeout(timer);
+    timer = setTimeout(run, delay == null ? 2500 : delay);
+  }
+  function retryLater(){
+    const s = RETRY[Math.min(fails, RETRY.length - 1)]; fails++;
+    clearTimeout(timer); timer = setTimeout(run, s * 1000);
+  }
+
+  async function run(){
+    if(!key() || !CAN) return;
+    if(running){ again = true; return; }
+    if(!ready || restoring) return;                      /* фото ещё не загружены / идёт восстановление */
+    if(LOAD_FAILED) return setState('paused', 'Данные на телефоне не прочитались — облако не трогаем. Восстановите копию.');
+    if(!DB_OK) return setState('paused', 'Хранилище фото недоступно — облако не трогаем, чтобы не потерять фото там.');
+    if(navigator.onLine === false) return setState('offline', 'Нет интернета — отправлю, когда связь появится.');
+    running = true; again = false;
+    try{
+      const records = JSON.stringify(S);
+      if(totalRecords(S) === 0) return setState('paused', 'На телефоне нет данных — облако не трогаем.');
+      const photos = {};
+      for(const k of Object.keys(PH).sort()) photos[k] = await photoHash(k, PH[k]);
+      const fp = await sha(records + '\n' + JSON.stringify(photos));
+      if(st.lastFp && fp === st.lastFp){ fails = 0; if(st.state !== 'ok') setState('ok', ''); return; }  /* в облаке уже это же */
+      setState('sending', 'Отправляю…');
+
+      let missing = Object.keys(photos).filter(k => !sent.has(photos[k]));
+      for(let attempt = 0; attempt < 3; attempt++){
+        for(const k of missing){
+          const data = PH[k]; if(!data) continue;
+          const h = await photoHash(k, data);
+          const r = await api('PUT', '/api/photo/' + h, data);
+          if(r.status === 401) return setState('wrongkey', 'Ключ не подходит — проверьте его в настройках.');
+          if(!r.ok) throw new Error('photo ' + r.status);
+          sent.add(h);
+        }
+        lsSet(K_SENT, JSON.stringify(Array.from(sent)));
+        const r = await api('PUT', '/api/state',
+          JSON.stringify({ records: JSON.parse(records), photos, savedAt: new Date().toISOString() }));
+        if(r.ok){
+          fails = 0;
+          return setState('ok', '', { lastOk: new Date().toISOString(), lastFp: fp, cloudAt: r.json && r.json.savedAt });
+        }
+        if(r.status === 401) return setState('wrongkey', 'Ключ не подходит — проверьте его в настройках.');
+        if(r.status === 409 && r.json && r.json.error === 'refused_empty')
+          return setState('paused', 'Облако не перезаписано: на телефоне пусто, а в облаке есть данные.');
+        if(r.status === 409 && r.json && r.json.error === 'missing_photos'){
+          const need = new Set(r.json.missing);
+          need.forEach(h => sent.delete(h));
+          missing = Object.keys(photos).filter(k => need.has(photos[k]));
+          continue;                                     /* досылаем недостающие фото и повторяем */
+        }
+        throw new Error('state ' + r.status + (r.json && r.json.detail ? ': ' + r.json.detail : ''));
+      }
+      throw new Error('photos');
+    }catch(e){
+      setState('error', navigator.onLine === false ? 'Нет интернета — отправлю, когда связь появится.'
+        : 'Не получилось отправить, попробую снова. (' + String(e && e.message || e).slice(0, 80) + ')');
+      retryLater();
+    }finally{
+      running = false;
+      if(again) mark(500);
+    }
+  }
+
+  /* ---- восстановление ---- */
+  async function restore(date){
+    if(!key()) return;
+    let doc;
+    try{
+      const r = await api('GET', '/api/state' + (date ? '?date=' + encodeURIComponent(date) : ''));
+      if(r.status === 401) return alert('Ключ не подходит.');
+      if(r.status === 404) return alert('В облаке пока нет копии' + (date ? ' за эту дату.' : '.'));
+      if(!r.ok) throw new Error(r.status);
+      doc = r.json;
+    }catch(e){ return alert('Не удалось получить копию из облака. Проверьте интернет и попробуйте ещё раз.'); }
+    const c = doc.counts || {}, when = new Date(doc.savedAt).toLocaleString('ru-RU');
+    if(!confirm('Заменить ВСЕ данные на этом телефоне копией из облака?\n\n' +
+      'Копия от ' + when + '\nПлатьев: ' + (c.dresses || 0) + ', заказов: ' + (c.bookings || 0) +
+      ', клиенток: ' + (c.clients || 0) + ', фото: ' + (doc.photoCount || 0) +
+      '\n\nТо, что сейчас на телефоне, будет заменено. Если сомневаетесь — сначала «Сохранить в файл».')) return;
+    toast('Загружаю копию…', 60000);
+    restoring = true; clearTimeout(timer);
+    /* сначала скачиваем всё; если хоть что-то не скачалось — ничего не меняем */
+    const got = {};
+    const entries = Object.entries(doc.photos || {});
+    try{
+      for(let i = 0; i < entries.length; i += 4){
+        await Promise.all(entries.slice(i, i + 4).map(async ([k, h]) => {
+          const r = await api('GET', '/api/photo/' + h);
+          if(!r.ok) throw new Error('photo ' + r.status);
+          const data = await r.res.text();
+          if(await sha(data) !== h) throw new Error('photo damaged');
+          got[k] = data;
+        }));
+      }
+    }catch(e){ restoring = false; toast('', 1); return alert('Не удалось скачать фотографии. Ничего не изменено. Попробуйте ещё раз.'); }
+    for(const k of Object.keys(PH)) if(!(k in got)) await setPhoto(k, null);
+    for(const [k, v] of Object.entries(got)) await setPhoto(k, v);
+    Object.values(doc.photos || {}).forEach(h => sent.add(h));
+    lsSet(K_SENT, JSON.stringify(Array.from(sent)));
+    S = doc.records; LOAD_FAILED = false;           /* копия прочитана целиком — можно сохранять */
+    if(!save()){ restoring = false; return alert('Не удалось записать данные на телефон.'); }
+    toast('Восстановлено', 3000);
+    /* перезапуск: записи проходят тот же путь, что при обычном открытии */
+    setTimeout(() => location.reload(), 600);
+  }
+
+  /* ---- настройки ---- */
+  function statusHTML(){
+    if(!CAN) return 'Этот браузер не поддерживает облако.';
+    if(!key()) return 'Не подключено.';
+    const t = st.lastOk ? new Date(st.lastOk).toLocaleString('ru-RU', { day:'numeric', month:'long', hour:'2-digit', minute:'2-digit' }) : 'ещё не было';
+    const col = st.state === 'ok' ? 'var(--sage)' : (st.state === 'sending' || st.state === 'offline' || st.state === 'pending') ? 'var(--dim)' : 'var(--alert)';
+    const word = { ok:'всё в облаке', pending:'есть новые изменения', sending:'отправляю…', offline:'ждёт интернета', error:'ошибка', wrongkey:'неверный ключ', paused:'остановлено' }[st.state] || 'ожидание';
+    return `<div class="kv"><span>Последняя синхронизация</span><span class="v" style="font-size:15px">${esc(t)}</span></div>
+      <div class="kv"><span>Состояние</span><span class="v" style="font-size:15px;color:${col}">${esc(word)}</span></div>
+      ${st.msg ? `<div class="tiny" style="line-height:1.45;padding:6px 0 2px">${esc(st.msg)}</div>` : ''}`;
+  }
+  function settingsHTML(){
+    if(!CAN) return '';
+    if(!key()) return `
+      <div class="sect"><h2>Облако</h2></div>
+      <div class="note">Копия всех данных и фото в облаке, обновляется сама. Введите ключ синхронизации один раз.</div>
+      <div class="field"><label>Ключ синхронизации</label>
+        <input id="cloudKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+      <button class="btn" onclick="Cloud.connect()">Подключить облако</button>`;
+    return `
+      <div class="sect"><h2>Облако</h2></div>
+      <div class="card" id="cloudStatus">${statusHTML()}</div>
+      <button class="btn ghost" onclick="Cloud.syncNow()">Синхронизировать сейчас</button><div style="height:9px"></div>
+      <button class="btn ghost" onclick="Cloud.restore()">Восстановить из облака</button><div style="height:9px"></div>
+      <button class="btn ghost sm" onclick="Cloud.pickDate()">Восстановить копию за другой день…</button>
+      <div class="tiny" style="margin-top:8px;line-height:1.45">Ключ сохранён на этом телефоне.
+        <a href="#" onclick="Cloud.forget();return false" style="color:var(--dim)">Отключить облако</a></div>`;
+  }
+  async function connect(){
+    const inp = document.getElementById('cloudKey'), k = (inp && inp.value || '').trim();
+    if(k.length < 16) return alert('Ключ слишком короткий — проверьте, что он скопирован целиком.');
+    let r;
+    try{ r = await api('GET', '/api/ping', null, k); }
+    catch(e){ return alert('Нет связи с сервером. Проверьте интернет.'); }
+    if(r.status === 401) return alert('Ключ не подходит.');
+    if(!r.ok) return alert('Облако ещё не настроено на сервере (' + r.status + ').');
+    lsSet(K_KEY, k); fails = 0;
+    setState('idle', '', { lastFp: null });
+    const L = r.json && r.json.latest;
+    toast('Облако подключено', 2500);
+    openSettings();
+    if(L && totalRecords(S) === 0 && confirm('В облаке есть копия от ' + new Date(L.savedAt).toLocaleString('ru-RU') +
+       ', а на этом телефоне пусто. Восстановить её сейчас?')) return restore();
+    mark(300);
+  }
+  function forget(){
+    if(!confirm('Отключить облако на этом телефоне? Данные в облаке останутся.')) return;
+    lsSet(K_KEY, null); lsSet(K_ST, null); st = {}; openSettings();
+  }
+  async function pickDate(){
+    let r;
+    try{ r = await api('GET', '/api/snapshots'); }catch(e){ return alert('Нет связи с сервером.'); }
+    if(!r.ok) return alert(r.status === 401 ? 'Ключ не подходит.' : 'Не удалось получить список копий.');
+    const dates = (r.json && r.json.dates) || [];
+    if(!dates.length) return alert('Копий пока нет.');
+    const ans = prompt('Копии по дням (последние ' + Math.min(dates.length, 30) + '):\n' +
+      dates.slice(0, 30).join('\n') + '\n\nВведите дату (ГГГГ-ММ-ДД):', dates[0]);
+    if(!ans) return;
+    if(!dates.includes(ans.trim())) return alert('Копии за эту дату нет.');
+    restore(ans.trim());
+  }
+  function syncNow(){ fails = 0; st.lastFp = null; mark(0); }
+
+  /* ---- подключаемся к приложению ---- */
+  const _save = save;
+  save = function(){ const ok = _save.apply(this, arguments); if(ok) mark(); return ok; };
+  const _setPhoto = setPhoto;
+  setPhoto = function(){ const p = _setPhoto.apply(this, arguments); p.then(() => mark(), () => {}); return p; };
+  window.addEventListener('online', () => { fails = 0; mark(300); });
+  document.addEventListener('visibilitychange', () => { if(!document.hidden) mark(1500); });
+  Promise.resolve(window.PHOTOS_READY).catch(() => {}).then(() => { ready = true; mark(1500); });
+
+  return { mark, run, restore, connect, forget, pickDate, syncNow, settingsHTML, statusHTML };
+})();
 </script>
 </body>
 </html>
