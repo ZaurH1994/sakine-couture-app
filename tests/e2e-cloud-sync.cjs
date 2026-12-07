@@ -34,7 +34,7 @@ async function enterKey(page, key){
 }
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.PW_PROXY ? { proxy: { server: process.env.PW_PROXY } } : {});
   // ---------- Phone 1 with fake data ----------
   const { ctx, page } = await newPhone(browser);
   const fake = await page.evaluate(async ({ PHONES }) => {
