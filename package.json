@@ -1,0 +1,9 @@
+{
+  "name": "sakine-couture-app",
+  "private": true,
+  "type": "module",
+  "description": "Sakiné Couture booking app + cloud sync (Netlify Functions + Netlify Blobs)",
+  "dependencies": {
+    "@netlify/blobs": "^11.1.12"
+  }
+}
