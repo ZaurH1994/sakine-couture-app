@@ -2745,9 +2745,12 @@ function openSettings(){
   const mb = (Object.values(PH).reduce((s,v) => s + v.length, 0) / 1048576).toFixed(1);
   openSheet(`
     <h3>Резервная копия</h3>
-    <div class="note">Данные хранятся только на этом телефоне — не в iCloud.
+    <div class="note">${typeof Cloud !== 'undefined' && Cloud.connected()
+      ? `Данные хранятся на этом телефоне, а копия сама уходит в облако (см. «Облако» ниже).<br><br>
+      <b>Файл-копию всё равно полезно иногда сохранять себе в WhatsApp.</b>`
+      : `Данные хранятся только на этом телефоне — не в iCloud.
       Если очистить Safari или потерять телефон, восстановить их можно только из копии.<br><br>
-      <b>Раз в месяц сохраняйте копию и отправляйте себе в WhatsApp.</b></div>
+      <b>Раз в месяц сохраняйте копию и отправляйте себе в WhatsApp.</b>`}</div>
     <button class="btn" onclick="exportData()">Сохранить в файл</button><div style="height:9px"></div>
     <label class="btn ghost" style="display:block">Восстановить из файла
       <input type="file" accept="application/json,.json" style="display:none" onchange="importData(this)"></label>
@@ -3109,7 +3112,7 @@ const Cloud = (() => {
   document.addEventListener('visibilitychange', () => { if(!document.hidden) mark(1500); });
   Promise.resolve(window.PHOTOS_READY).catch(() => {}).then(() => { ready = true; mark(1500); });
 
-  return { mark, run, restore, connect, forget, pickDate, syncNow, settingsHTML, statusHTML };
+  return { mark, run, restore, connect, forget, pickDate, syncNow, settingsHTML, statusHTML, connected: () => !!key() && CAN };
 })();
 </script>
 </body>
