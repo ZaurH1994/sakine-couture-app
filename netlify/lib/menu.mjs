@@ -14,7 +14,7 @@ const BACK = "⬅️ Главное меню";
 const kb = (rows) => ({ reply_markup: { keyboard: rows.map((r) => r.map((text) => ({ text }))), resize_keyboard: true, is_persistent: true } });
 export const MENUS = {
   main: kb([["📣 Реклама", "📸 Сторис"], ["📊 Статистика", "💬 Клиентки"], ["⚙️ Настройки"]]),
-  ads: kb([["📈 Отчёт"], ["💰 Лимит в месяц", "⏯ Пауза / Запуск"], ["🎯 Объявления", "➕ Продвигать пост"], [BACK]]),
+  ads: kb([["📈 Отчёт"], ["⏸ Пауза рекламы", "▶️ Запуск рекламы"], ["💰 Лимит в месяц"], ["🎯 Объявления", "➕ Продвигать пост"], [BACK]]),
   stories: kb([["📋 План на сегодня", "📈 Итоги сторис"], ["⏸ Пауза сторис", "▶️ Включить сторис"], ["⏭ Пропустить следующую", "🕘 История"], [BACK]]),
   stats: kb([["💵 Деньги", "📱 Instagram"], ["🔁 Путь клиентки", "🏆 Конкуренты"], [BACK]]),
   clients: kb([["📥 Новые", "⏳ Без ответа"], ["⚡ Скорость ответа", "⏰ Когда пишут"], ["🔥 Что спрашивают"], [BACK]]),
@@ -74,7 +74,7 @@ export async function adsPause(context, paused) {
   await adsLog(st, paused ? "Реклама поставлена на паузу вручную" : "Реклама запущена вручную");
   if (paused) {
     if (S.campaignId) { try { await writer.setStatus(S.campaignId, "PAUSED"); } catch (e) { return "⚠️ " + e.message.slice(0, 200); } }
-    return "⏸ Реклама на паузе. Нажмите «⏯ Пауза / Запуск», чтобы запустить.";
+    return "⏸ Реклама на паузе. Чтобы запустить — «▶️ Запуск рекламы».";
   }
   try { const { manage } = await import("./ads.mjs"); await manage(context, writer); } catch (e) { return "⚠️ " + e.message.slice(0, 200); }
   return "▶️ Реклама запущена (в пределах месячного лимита).";
@@ -289,12 +289,19 @@ export async function route(text, context, chatId) {
       await st.setJSON(`await/${chatId}`, { kind: "cap" });
       return { text: "Новый лимит применяется сразу: бюджет на оставшиеся дни месяца пересчитывается.", menu: "ads" };
     }
-    case "⏯ Пауза / Запуск": {
+    case "⏸ Пауза рекламы": {
       const S = await getSettings(st);
-      if (S.paused) return { text: await adsPause(context, false), menu: "ads" };
-      await send(chatId, "⏸ Поставить рекламу на паузу?\nОбъявления перестанут показываться, пока вы снова не нажмёте «⏯ Пауза / Запуск».",
+      if (S.paused) return { text: "⏸ Реклама уже на паузе. Чтобы запустить — «▶️ Запуск рекламы».", menu: "ads" };
+      await send(chatId, "⏸ Поставить рекламу на паузу?\nОбъявления перестанут показываться, пока вы не нажмёте «▶️ Запуск рекламы».",
         { reply_markup: { inline_keyboard: [[{ text: "⏸ Да, пауза", callback_data: "adpause:yes" }, { text: "Отмена", callback_data: "adpause:no" }]] } });
       return { text: "Подтвердите кнопкой выше 👆", menu: "ads" };
+    }
+    case "⏯ Пауза / Запуск": // old button from an earlier menu
+    case "▶️ Запуск рекламы": {
+      const S = await getSettings(st);
+      if (!S.paused && t === "▶️ Запуск рекламы") return { text: "▶️ Реклама уже работает.", menu: "ads" };
+      if (!S.paused) return { text: "Кнопки обновились: «⏸ Пауза рекламы» и «▶️ Запуск рекламы» 👇", menu: "ads" };
+      return { text: await adsPause(context, false), menu: "ads" };
     }
     case "🎯 Объявления": return { text: await adsList(context), menu: "ads" };
     case "➕ Продвигать пост": await promotePicker(context, chatId); return { text: "Нажмите «➕ В рекламу» под постом. Система протестирует его на части бюджета и оставит, если он приносит переписки дешевле.", menu: "ads" };
