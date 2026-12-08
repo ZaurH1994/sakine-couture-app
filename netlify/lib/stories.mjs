@@ -128,7 +128,7 @@ export function dressValues(records, today) {
 
 // ---------- data from Instagram ----------
 export async function loadCandidates(today) {
-  const fields = "id,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp,caption,children{media_type,media_url},insights.metric(reach,saved,shares,total_interactions)";
+  const fields = "id,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp,caption,children{id,media_type,media_url},insights.metric(reach,saved,shares,total_interactions)";
   const j = await graph(`${IG_USER_ID}/media`, { fields, limit: 100 });
   const day = Number(today.slice(8, 10));
   return (j.data || []).flatMap((m) => {
@@ -139,7 +139,7 @@ export async function loadCandidates(today) {
     const kids = ((m.children && m.children.data) || []).filter((k) => k.media_type === "IMAGE");
     if (!kids.length) return [];
     const k = kids[day % kids.length]; // rotate carousel photos day by day
-    return [{ ...base, kind: "IMAGE", url: k.media_url, thumb: k.media_url }];
+    return [{ ...base, kind: "IMAGE", url: k.media_url, thumb: k.media_url, child: k.id }];
   });
 }
 export async function onlineFollowers() {
@@ -175,7 +175,7 @@ export async function makePlan(context, { force = false } = {}) {
   return plan;
 }
 
-function slim(m) { return m && { id: m.id, kind: m.kind, url: m.url, thumb: m.thumb, permalink: m.permalink, dress: m.dress || null }; }
+function slim(m) { return m && { id: m.id, kind: m.kind, url: m.url, thumb: m.thumb, permalink: m.permalink, dress: m.dress || null, child: m.child || null }; }
 
 // Reels go to Instagram through our own address (/sv/…): Instagram refuses to re-download its own reel files
 // for a story (error 2207076), but accepts the same video from a normal web address.
@@ -186,7 +186,13 @@ export function storyVideoUrl(id) {
 }
 async function createContainer(m) {
   const p = { media_type: "STORIES" };
-  if (m.kind === "VIDEO") p.video_url = storyVideoUrl(m.id); else p.image_url = m.url;
+  if (m.kind === "VIDEO") p.video_url = storyVideoUrl(m.id);
+  else {
+    // a fresh link at posting time (links saved in the morning plan can expire by the evening)
+    let url = m.url;
+    try { const f = await graph(m.child || m.id, { fields: "media_url" }); if (f.media_url) url = f.media_url; } catch {}
+    p.image_url = url;
+  }
   const j = await graph(`${IG_USER_ID}/media`, p, "POST");
   return j.id;
 }
