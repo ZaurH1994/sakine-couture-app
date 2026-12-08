@@ -2,7 +2,8 @@
 // Only people on the access list get answers; a stranger can only join with a one-time invite code.
 import { json } from "../lib/common.mjs";
 import { botStore, webhookSecret, send, tg } from "../lib/telegram.mjs";
-import { route, MENUS, isAllowed, tryInvite, handleTag } from "../lib/menu.mjs";
+import { route, MENUS, isAllowed, tryInvite, handleTag, capAnswer, promoteAnswer } from "../lib/menu.mjs";
+import { seasonAnswer } from "../lib/ads.mjs";
 import { reject } from "../lib/stories.mjs";
 
 export default async (req, context) => {
@@ -16,7 +17,15 @@ export default async (req, context) => {
     const q = u.callback_query, chat = q.message && q.message.chat && q.message.chat.id;
     let text = "";
     if (chat && (await isAllowed(st, chat))) {
-      if ((q.data || "").startsWith("tag:")) text = await handleTag(context, chat, q.message.message_id, q.data);
+      const d = q.data || "";
+      if (d.startsWith("tag:")) text = await handleTag(context, chat, q.message.message_id, d);
+      if (d.startsWith("cap:")) text = await capAnswer(context, d);
+      if (d.startsWith("promote:")) text = await promoteAnswer(context, chat, q.message.message_id, d);
+      if (d.startsWith("season:")) {
+        text = await seasonAnswer(context, d);
+        try { await tg("editMessageReplyMarkup", { chat_id: chat, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }); } catch {}
+        if (text) { try { await send(chat, "✅ " + text); } catch {} }
+      }
       const m = /^rej:(\d{4}-\d{2}-\d{2}):(\d+)$/.exec(q.data || "");
       if (m) {
         text = await reject(context, m[1], Number(m[2]));
