@@ -160,3 +160,39 @@ export const dmTexts = {
       `\n\n<i>Платья — по пересланным постам, ответам на сторис и фото (фото сверяются раз в неделю). Вопросы — по ключевым словам AZ/RU.</i>`;
   },
 };
+
+// ---------- reply reminders (checked every 15 min) ----------
+// Owner's schedule: remind after 1 h, 3 h, 6 h, 1 day, 2 days, 3 days without a reply, then stop
+// (the chat stays listed in "Без ответа"). No pings 00:00–09:00 Baku; a step that falls at night is sent at 09:00.
+const STEPS_H = [1, 3, 6, 24, 48, 72];
+const QUIET_FROM = 0, QUIET_TO = 9;
+const STOP_AFTER_H = 72;
+const waitText = (h) => h < 24 ? `${h} ч` : h < 48 ? "1 день" : `${Math.floor(h / 24)} дня`;
+export async function replyAlerts(context, sendAll, now = new Date(), test = null) {
+  const st = (test && test.st) || botStore(context);
+  const hour = (now.getUTCHours() + 4) % 24;
+  if (hour >= QUIET_FROM && hour < QUIET_TO) return "quiet hours";
+  const j = test && test.convs ? { data: test.convs } : await graph(`${PAGE_ID}/conversations`,
+    { platform: "instagram", fields: "participants,messages.limit(1){created_time,from,message,attachments{image_data{url}},shares{link}}", limit: 25 }, "GET", await pageToken());
+  const alerted = (await st.get("dm/alerted", { type: "json" })) || {};
+  const sent = [];
+  for (const c of j.data || []) {
+    const m = c.messages && c.messages.data && c.messages.data[0];
+    if (!m) continue;
+    if (m.from && m.from.id === IG_USER_ID) { for (const k of Object.keys(alerted)) if (k.startsWith(c.id + "@")) delete alerted[k]; continue; } // we replied: stop reminders
+    const hours = (now - new Date(m.created_time)) / 3600000;
+    if (hours < 1 || hours > STOP_AFTER_H + 24) continue;
+    const step = STEPS_H.filter((h) => h <= hours).pop();                             // the latest reminder step reached
+    const key = c.id + "@" + m.created_time;                                          // a new client message restarts the count
+    if (!step || (alerted[key] || 0) >= step) continue;
+    const who = ((c.participants && c.participants.data) || []).map((p) => p.username).find((u) => u && u !== "sakine_couture");
+    const snippet = (m.message || (m.attachments ? "📷 фото" : m.shares ? "↪️ пост" : "…")).slice(0, 80).replace(/[&<>]/g, (x) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[x]);
+    sent.push(`⏳ ${who ? `<a href="https://instagram.com/${who}">@${who}</a>` : "Клиентка"} ждёт ответа <b>${waitText(Math.floor(hours))}</b>${step === STOP_AFTER_H ? " — последнее напоминание" : ""}\n«${snippet}»`);
+    for (const k of Object.keys(alerted)) if (k.startsWith(c.id + "@") && k !== key) delete alerted[k];
+    alerted[key] = step;
+  }
+  for (const k of Object.keys(alerted)) { const t = k.split("@")[1]; if (t && now - new Date(t) > (STOP_AFTER_H + 24) * 3600000) delete alerted[k]; }
+  await st.setJSON("dm/alerted", alerted);
+  if (sent.length) await sendAll(sent.join("\n\n"));
+  return `alerts: ${sent.length}`;
+}
