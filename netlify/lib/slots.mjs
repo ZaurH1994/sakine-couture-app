@@ -57,6 +57,38 @@ async function perfSince(adId, since, until) {
   return { spend: num(r.spend), conv: conv(r), freq: num(r.frequency) };
 }
 
+// ---------- splitting the day's money between the 2 ad sets: by results, not 50/50 ----------
+// Each ad's cost per message over its last 7 days (pulled to the average while there is little evidence, so a new ad
+// starts near an even split). Cheaper messages → bigger share. Floors keep a fair test: a challenger in its 7-day trial
+// gets at least 35%, the owner's chosen post at least 30%, any ad at least 25% (and never more than 75%).
+export function splitShares(rows) {          // rows: [{ key, eff, floor }]
+  if (rows.length < 2) return Object.fromEntries(rows.map((r) => [r.key, 1]));
+  const w = rows.map((r) => Math.pow(Math.max(0.05, r.eff), 2));
+  const tot = w.reduce((a, b) => a + b, 0);
+  // two ads: the first one's share is kept between its own floor and (1 − the other's floor), and at most 75%
+  const [f0, f1] = [rows[0].floor || 0.25, rows[1].floor || 0.25];
+  const a0 = Math.min(Math.max(w[0] / tot, f0), 1 - f1, 0.75), a1 = 1 - a0;
+  const sh = [a0, Math.min(a1, 0.75)];
+  return Object.fromEntries(rows.map((r, i) => [r.key, Math.round(sh[i] * 1000) / 1000]));
+}
+export async function budgetShares(S, today, avg) {
+  const bySet = {};
+  for (const s of S.slots || []) (bySet[s.adset || S.adsetId] = bySet[s.adset || S.adsetId] || []).push(s);
+  const rows = [];
+  for (const [key, list] of Object.entries(bySet)) {
+    let spend = 0, c = 0, floor = 0.25;
+    for (const s of list) {
+      const since = [addDays(today, -7), s.started || ""].sort().pop();
+      const r = await perfSince(s.adId, since, addDays(today, -1)).catch(() => ({ spend: 0, conv: 0 }));
+      spend += r.spend; c += r.conv;
+      if (s.source === "owner") floor = Math.max(floor, 0.30);
+      if (s.role === "challenger" && s.started > addDays(today, -7)) floor = Math.max(floor, 0.35);
+    }
+    rows.push({ key, eff: eff(spend, c, avg), floor, spend, conv: c });
+  }
+  return { shares: splitShares(rows), rows };
+}
+
 // ---------- choosing ----------
 // candidates: [{ post, name, adId?, adset?, organic?, demand? }]
 export function rankProven(cands, hist, avg) {
