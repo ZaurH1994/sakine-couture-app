@@ -34,8 +34,25 @@ function seeded(seedStr) { // small deterministic PRNG per day
 }
 
 // ---------- 1) choose the hours ----------
+// Each weekday has its own hours: the DM pattern of THAT weekday and the reach of stories posted on THAT weekday,
+// both pulled towards the all-days pattern until that weekday has enough data of its own.
+export function weekdayDm(dmAll = {}, dmWd = {}, prior = 40) {
+  const totA = Object.values(dmAll).reduce((a, b) => a + b, 0), totW = Object.values(dmWd).reduce((a, b) => a + b, 0);
+  if (!totA) return dmWd;
+  const out = {};
+  for (let h = 0; h < 24; h++) out[h] = ((dmWd[h] || 0) + prior * (dmAll[h] || 0) / totA) / (totW + prior);
+  return out;
+}
+export function weekdayReach(all = {}, wd = {}, prior = 3) {
+  const out = {};
+  for (const h of new Set([...Object.keys(all), ...Object.keys(wd)])) {
+    const a = all[h] || { sum: 0, n: 0 }, w = wd[h] || { sum: 0, n: 0 }, avgA = a.n ? a.sum / a.n : 0;
+    out[h] = { sum: w.sum + prior * avgA, n: w.n + prior };
+  }
+  return out;
+}
 export function scoreHours({ online = {}, dm = DM_HOURS, storyReach = {} }) {
-  const norm = (o) => { const m = Math.max(1, ...Object.values(o)); return (h) => (o[h] || 0) / m; };
+  const norm = (o) => { const m = Math.max(1e-9, ...Object.values(o)); return (h) => (o[h] || 0) / m; };
   const on = norm(online), dmN = norm(dm);
   const hasStory = Object.keys(storyReach).length >= 5;
   const sr = norm(Object.fromEntries(Object.entries(storyReach).map(([h, v]) => [h, v.sum / Math.max(1, v.n)])));
@@ -158,12 +175,16 @@ export async function makePlan(context, { force = false } = {}) {
   const existing = await st.get(key, { type: "json" });
   if (existing && !force) return existing;
   const get = async (k, d) => (await st.get(k, { type: "json" })) || d;
-  const [settings, history, bad, storyReach, learn, tags] = await Promise.all([
+  const [settings, history, bad, storyReach, learn, tags, reachWd, dmStats] = await Promise.all([
     get("stories/settings", {}), get("stories/history", []), get("stories/bad", []),
-    get("stories/hour-reach", {}), get("stories/learn", {}), get("tags", {})]);
+    get("stories/hour-reach", {}), get("stories/learn", {}), get("tags", {}), get("stories/hour-reach-wd", {}), get("dm/stats", {})]);
+  const wdNow = new Date(Date.UTC(...today.split("-").map((x, i) => (i === 1 ? x - 1 : +x)))).getUTCDay();
+  const dmAll = dmStats.wdh ? Object.values(dmStats.wdh).reduce((acc, o) => { for (const [h, c] of Object.entries(o)) acc[h] = (acc[h] || 0) + c; return acc; }, {}) : null;
+  const dm = dmAll ? weekdayDm(dmAll, dmStats.wdh[wdNow] || {}) : DM_HOURS;
+  const reach = weekdayReach(storyReach, reachWd[wdNow] || {});
   const [online, latest] = await Promise.all([onlineFollowers(), loadLatest(context).catch(() => null)]);
   const n = storiesCount(today, settings.countAdj || 0);
-  const times = pickSlots(scoreHours({ online, storyReach }), n);
+  const times = pickSlots(scoreHours({ online, dm, storyReach: reach }), n);
   const ranked = rankCandidates(await loadCandidates(today), { learn, tags, dressValue: dressValues(latest && latest.records, today), demand: demandMap(await get("dm/stats", {}), tags) });
   const { chosen, backups } = pickPosts(ranked, { history, bad, today, n });
   const plan = {
@@ -288,6 +309,7 @@ export async function learnFromStories(context) {
   const plan = await st.get(`stories/plan/${y}`, { type: "json" });
   if (plan && !plan.learned) {
     const hr = (await st.get("stories/hour-reach", { type: "json" })) || {};
+    const hrWd = (await st.get("stories/hour-reach-wd", { type: "json" })) || {};
     const learn = (await st.get("stories/learn", { type: "json" })) || { media: {}, dress: {} };
     const days = (await st.get("stories/days", { type: "json" })) || [];
     const reaches = [];
@@ -299,13 +321,15 @@ export async function learnFromStories(context) {
         s.result = { reach, inter }; reaches.push(reach);
         const h = Number(s.time.slice(0, 2));
         hr[h] = { sum: (hr[h] ? hr[h].sum : 0) + reach, n: (hr[h] ? hr[h].n : 0) + 1 };
+        const w = new Date(Date.UTC(...y.split("-").map((x, i) => (i === 1 ? x - 1 : +x)))).getUTCDay();
+        const W = (hrWd[w] = hrWd[w] || {}); W[h] = { sum: (W[h] ? W[h].sum : 0) + reach, n: (W[h] ? W[h].n : 0) + 1 };
         const add = (bucket, id) => { const L = bucket[id] || { n: 0, reach: 0, int: 0 }; L.n++; L.reach += reach; L.int += inter; bucket[id] = L; };
         add(learn.media, s.media.id); if (s.media.dress) add(learn.dress, s.media.dress);
       } catch {}
     }
     if (reaches.length) days.push({ date: y, reaches });
     plan.learned = true;
-    await Promise.all([st.setJSON(`stories/plan/${y}`, plan), st.setJSON("stories/hour-reach", hr),
+    await Promise.all([st.setJSON(`stories/plan/${y}`, plan), st.setJSON("stories/hour-reach", hr), st.setJSON("stories/hour-reach-wd", hrWd),
       st.setJSON("stories/learn", learn), st.setJSON("stories/days", days.slice(-60))]);
   }
   // weekly (Mondays): does the last story of the day still reach people? then keep or add; if not, post fewer
