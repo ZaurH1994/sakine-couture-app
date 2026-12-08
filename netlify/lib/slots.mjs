@@ -18,6 +18,9 @@ import { graph } from "./meta.mjs";
 import { botStore, bakuToday, addDays, human, send, tg, getPeople } from "./telegram.mjs";
 import { loadCandidates, demandMap } from "./stories.mjs";
 import { AD_ACCOUNT, conv, getSettings, saveSettings, log } from "./ads.mjs";
+import { zernioOn } from "./zernio.mjs";
+// new ads can be created: after Meta verification (appLive) or through Zernio until then
+const canCreate = (S) => !!S.appLive || zernioOn();
 
 export const SLOTS = 2;
 const CHALLENGE_DAYS = 7, CHALLENGE_MAX = 14, TRIED_COOLDOWN = 60, PRIOR = 8;
@@ -79,7 +82,7 @@ export function rankPotential(cands, hist, avg, S, today) {
 
 // ---------- applying ----------
 async function adsetFor(i, S, creator, dry) {
-  if (i === 0 || !S.appLive) return S.adsetId;
+  if (i === 0 || !canCreate(S)) return S.adsetId;
   if (!S.adset2Id && !dry) {                                   // after verification: a second ad set with the same audience
     const j = await graph(`${S.adsetId}/copies`, { deep_copy: "false", status_option: "PAUSED" }, "POST");
     S.adset2Id = j.copied_adset_id;
@@ -93,7 +96,7 @@ async function activate(i, cand, S, creator, hist, dry) {
   const existing = (hist.adsByPost[cand.post] || []).find((a) => a.adset === adset && a.status !== "DELETED" && a.status !== "ARCHIVED")
     || (cand.adId && cand.adset === adset ? { id: cand.adId } : null);
   if (existing) { if (!dry) await creator.setStatus(existing.id, "ACTIVE"); return { adId: existing.id, adset: existing.adset || adset }; }
-  if (!S.appLive) throw new Error("до верификации Meta новые объявления создавать нельзя");
+  if (!canCreate(S)) throw new Error("до верификации Meta новые объявления создавать нельзя");
   if (dry) return { adId: "new", adset };
   return { adId: await creator.createAd(adset, { id: cand.post, name: cand.name }), adset };
 }
@@ -111,7 +114,7 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
     const a = list.find((x) => ours.has(x.adset) && x.status !== "DELETED" && x.status !== "ARCHIVED");
     if (a) cands.push({ post, name: a.name, adId: a.id, adset: a.adset });
   }
-  if (S.appLive) {
+  if (canCreate(S)) {
     try {
       const posts = await loadCandidates(today);
       const tags = (await st.get("tags", { type: "json" })) || {};
@@ -276,7 +279,7 @@ const ownerEnd = (S) => ownerSlots(S).map((x) => x.until).sort().pop();
 
 export async function startPick(context, chatId, kind = "new") {
   const st = botStore(context), S = await getSettings(st), today = bakuToday();
-  if (!S.appLive) return "⏳ Выбор постов для рекламы заработает после верификации Meta.\nСейчас система сама держит в рекламе 2 лучших поста.";
+  if (!canCreate(S)) return "⏳ Выбор постов для рекламы заработает после верификации Meta.\nСейчас система сама держит в рекламе 2 лучших поста.";
   const posts = (await loadCandidates(today)).slice(0, 8);
   await st.setJSON(PK(chatId), { kind, posts: [], offered: posts.map((p) => ({ id: p.id, name: `${p.kind === "VIDEO" ? "Рилс" : "Пост"} ${human(p.ts.slice(0, 10))}` })) });
   for (const p of posts) {

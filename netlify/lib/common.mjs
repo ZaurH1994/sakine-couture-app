@@ -10,7 +10,7 @@ export const MAX_STATE_BYTES = 5 * 1024 * 1024; // records only, photos travel s
 export const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 export const RECORD_LISTS = ["dresses", "bookings", "expenses", "payments", "fittings", "clients"];
 
-const env = (name) =>
+export const env = (name) =>
   (globalThis.Netlify && Netlify.env && Netlify.env.get(name)) || process.env[name] || "";
 
 // Production data lives in its own store. Every other context (deploy previews,
