@@ -16,7 +16,8 @@ export async function syncDMs(context) {
   const cache = (await st.get("dm/convs", { type: "json" })) || {};
   const state = (await st.get("dm/state", { type: "json" })) || {};
   const tok = await pageToken();
-  const fields = "updated_time,messages.limit(20){created_time,from,message,shares{link},story{reply_to{id}},attachments{image_data{url}}}";
+  const fields = "updated_time,participants,messages.limit(20){created_time,from,message,shares{link},story{reply_to{id}},attachments{image_data{url}}}";
+  const whoOf = (c) => ((c.participants && c.participants.data) || []).map((p) => p.username).find((u) => u && u !== "sakine_couture") || null;
   // which post a message points to: a shared post of ours, or a reply to a story our system posted
   const media = await graph(`${IG_USER_ID}/media`, { fields: "id,permalink", limit: 100 });
   const byCode = new Map((media.data || []).map((m) => [shortcode(m.permalink), m.id]));
@@ -60,7 +61,7 @@ export async function syncDMs(context) {
       msgs.sort((a, b) => a.t.localeCompare(b.t));
       const old = cache[c.id] ? cache[c.id].m : [];
       const seen = new Set(old.map((m) => m.t + (m.biz ? 1 : 0)));
-      cache[c.id] = { u: c.updated_time, m: old.concat(msgs.filter((m) => !seen.has(m.t + (m.biz ? 1 : 0)))).slice(-60) };
+      cache[c.id] = { u: c.updated_time, who: whoOf(c) || (cache[c.id] && cache[c.id].who) || null, m: old.concat(msgs.filter((m) => !seen.has(m.t + (m.biz ? 1 : 0)))).slice(-60) };
       if (new Date(c.updated_time) < new Date(Date.now() - KEEP_DAYS * 86400000)) stop = true;
     }
     after = j.paging && j.paging.next ? j.paging.cursors.after : null;
@@ -75,6 +76,13 @@ export async function syncDMs(context) {
   await st.setJSON("dm/state", backfillDone
     ? { lastSync: startedAt, cursor: null, backfill: false }
     : { lastSync: state.lastSync || null, cursor: after, backfill: true, startedAt });
+  // usernames for clients still waiting for a reply (older chats cached before usernames were stored)
+  let lookups = 0;
+  for (const [id, c] of Object.entries(cache)) {
+    const last = c.m[c.m.length - 1];
+    if (c.who || !last || last.biz || lookups >= 10) continue;
+    try { const j = await graph(id, { fields: "participants" }, "GET", tok); c.who = whoOf(j); lookups++; } catch {}
+  }
   await st.setJSON("dm/vision-queue", queue);
   const vision = (await st.get("dm/vision", { type: "json" })) || {};
   const stats = computeStats(cache, new Date(), vision);
@@ -104,7 +112,7 @@ export function computeStats(cache, now = new Date(), vision = {}) {
     if (firstClient) { const d = day(firstClient.t); if (d === today) newToday++; if (d >= d7) newWeek++; }
     const last = m[m.length - 1];
     const waitMin = (now - new Date(last.t)) / 60000;
-    if (!last.biz && waitMin > 60 && waitMin < 7 * 1440) unanswered.push(waitMin);
+    if (!last.biz && waitMin > 60 && waitMin < 7 * 1440) unanswered.push({ min: waitMin, who: c.who || null, x: (last.x || (last.img ? "📷 фото" : last.p ? "↪️ пост" : "…")).slice(0, 60) });
     for (let i = 0; i < m.length; i++) {
       const x = m[i]; if (x.biz) continue;
       const d = day(x.t);
@@ -123,7 +131,8 @@ export function computeStats(cache, now = new Date(), vision = {}) {
   speeds.sort((a, b) => a - b);
   return {
     at: now.toISOString(), convs: Object.keys(cache).length, newToday, newWeek,
-    unanswered: unanswered.length, oldestWaitMin: unanswered.length ? Math.max(...unanswered) : 0,
+    unanswered: unanswered.length, oldestWaitMin: unanswered.length ? Math.max(...unanswered.map((u) => u.min)) : 0,
+    waitingList: unanswered.sort((a, b) => b.min - a.min).slice(0, 10),
     medianReplyMin: speeds.length ? speeds[Math.floor(speeds.length / 2)] : null, replies: speeds.length,
     hours, wdays, cats, asked,
   };
@@ -132,7 +141,12 @@ export function computeStats(cache, now = new Date(), vision = {}) {
 const fmtMin = (m) => m == null ? "—" : m < 60 ? `${Math.round(m)} мин` : m < 1440 ? `${(m / 60).toFixed(1).replace(".0", "")} ч` : `${(m / 1440).toFixed(1).replace(".0", "")} дн`;
 export const dmTexts = {
   fresh: (s) => `<b>📥 Новые переписки</b>\n\nСегодня: <b>${s.newToday}</b>\nЗа 7 дней: <b>${s.newWeek}</b>`,
-  waiting: (s) => `<b>⏳ Без ответа</b>\n\nЖдут ответа больше часа: <b>${s.unanswered}</b>` + (s.unanswered ? `\nДольше всех ждёт: ${fmtMin(s.oldestWaitMin)}\n\nКаждый неотвеченный вопрос — возможная потерянная бронь.` : " 👍"),
+  waiting: (s) => {
+    const esc = (t) => String(t).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+    const rows = (s.waitingList || []).map((u) => `• ${u.who ? `<a href="https://instagram.com/${u.who}">@${u.who}</a>` : "клиентка"} — ждёт ${fmtMin(u.min)}\n   «${esc(u.x)}»`);
+    return `<b>⏳ Без ответа</b>\n\nЖдут ответа больше часа: <b>${s.unanswered}</b>` +
+      (s.unanswered ? `\n\n${rows.join("\n")}\n\n<i>Найдите ник в поиске Директа. Каждый неотвеченный вопрос — возможная потерянная бронь.</i>` : " 👍");
+  },
   speed: (s) => `<b>⚡ Скорость ответа (7 дней)</b>\n\nОбычно отвечаете через: <b>${fmtMin(s.medianReplyMin)}</b>\n(по ${s.replies} ответам)\n\nЧем быстрее ответ — тем выше шанс брони. Цель: до 15 минут в часы пик.`,
   when: (s) => {
     const top = Object.entries(s.hours).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([h]) => `${String(h).padStart(2, "0")}:00`).join(", ");
@@ -146,3 +160,39 @@ export const dmTexts = {
       `\n\n<i>Платья — по пересланным постам, ответам на сторис и фото (фото сверяются раз в неделю). Вопросы — по ключевым словам AZ/RU.</i>`;
   },
 };
+
+// ---------- reply reminders (checked every 15 min) ----------
+// Owner's schedule: remind after 1 h, 3 h, 6 h, 1 day, 2 days, 3 days without a reply, then stop
+// (the chat stays listed in "Без ответа"). No pings 00:00–09:00 Baku; a step that falls at night is sent at 09:00.
+const STEPS_H = [1, 3, 6, 24, 48, 72];
+const QUIET_FROM = 0, QUIET_TO = 9;
+const STOP_AFTER_H = 72;
+const waitText = (h) => h < 24 ? `${h} ч` : h < 48 ? "1 день" : `${Math.floor(h / 24)} дня`;
+export async function replyAlerts(context, sendAll, now = new Date(), test = null) {
+  const st = (test && test.st) || botStore(context);
+  const hour = (now.getUTCHours() + 4) % 24;
+  if (hour >= QUIET_FROM && hour < QUIET_TO) return "quiet hours";
+  const j = test && test.convs ? { data: test.convs } : await graph(`${PAGE_ID}/conversations`,
+    { platform: "instagram", fields: "participants,messages.limit(1){created_time,from,message,attachments{image_data{url}},shares{link}}", limit: 25 }, "GET", await pageToken());
+  const alerted = (await st.get("dm/alerted", { type: "json" })) || {};
+  const sent = [];
+  for (const c of j.data || []) {
+    const m = c.messages && c.messages.data && c.messages.data[0];
+    if (!m) continue;
+    if (m.from && m.from.id === IG_USER_ID) { for (const k of Object.keys(alerted)) if (k.startsWith(c.id + "@")) delete alerted[k]; continue; } // we replied: stop reminders
+    const hours = (now - new Date(m.created_time)) / 3600000;
+    if (hours < 1 || hours > STOP_AFTER_H + 24) continue;
+    const step = STEPS_H.filter((h) => h <= hours).pop();                             // the latest reminder step reached
+    const key = c.id + "@" + m.created_time;                                          // a new client message restarts the count
+    if (!step || (alerted[key] || 0) >= step) continue;
+    const who = ((c.participants && c.participants.data) || []).map((p) => p.username).find((u) => u && u !== "sakine_couture");
+    const snippet = (m.message || (m.attachments ? "📷 фото" : m.shares ? "↪️ пост" : "…")).slice(0, 80).replace(/[&<>]/g, (x) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[x]);
+    sent.push(`⏳ ${who ? `<a href="https://instagram.com/${who}">@${who}</a>` : "Клиентка"} ждёт ответа <b>${waitText(Math.floor(hours))}</b>${step === STOP_AFTER_H ? " — последнее напоминание" : ""}\n«${snippet}»`);
+    for (const k of Object.keys(alerted)) if (k.startsWith(c.id + "@") && k !== key) delete alerted[k];
+    alerted[key] = step;
+  }
+  for (const k of Object.keys(alerted)) { const t = k.split("@")[1]; if (t && now - new Date(t) > (STOP_AFTER_H + 24) * 3600000) delete alerted[k]; }
+  await st.setJSON("dm/alerted", alerted);
+  if (sent.length) await sendAll(sent.join("\n\n"));
+  return `alerts: ${sent.length}`;
+}

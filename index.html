@@ -290,6 +290,9 @@ input[type=date]{min-height:48px}
   border-bottom:1px solid var(--line);font-size:13.5px}
 .per .chips{margin-top:5px}
 .per:last-child{border-bottom:0}
+.lv{min-height:44px}
+.search .clr{width:32px;height:32px;top:8px}
+.savebar{position:sticky;bottom:0;background:var(--ink2);padding:10px 0 4px;z-index:3}
 </style>
 </head>
 <body>
@@ -469,7 +472,11 @@ async function migratePhotos(){
 const photoOf = d => d && d.photo ? (PH[dressKey(d.id)] || null) : null;
 const idPhotoOf = b => b && b.idPhoto ? (PH[idKey(b.id)] || null) : null;
 async function setPhoto(key, data){
-  if(data){ PH[key] = data; await idbSet(key, data); }
+  if(data){
+    PH[key] = data;
+    const ok = await idbSet(key, data).catch(() => false);
+    if(!ok) toast('⚠️ Фото не сохранилось в памяти телефона — сохраните копию в файл', 4500);
+  }
   else { delete PH[key]; await idbDel(key); }
 }
 
@@ -507,13 +514,18 @@ function load(){
     /* Пустая база вместо сохранённой — это потеря всех данных.
        Лучше громко сказать и не дать перезаписать файл. */
     LOAD_FAILED = true;
+    /* сохраняем нечитаемые данные отдельно, чтобы их можно было скачать и разобрать */
+    try{ const r = localStorage.getItem(KEY); if(r && !localStorage.getItem(KEY + '.corrupt')) localStorage.setItem(KEY + '.corrupt', r); }catch(_){}
     try{ alert('Не удалось прочитать данные.\n\nНЕ добавляйте ничего новое — сначала восстановите копию через Настройки.'); }catch(_){}
     return JSON.parse(JSON.stringify(BLANK));
   }
 }
 /* Сохранение обязано быть громким: молчаливая потеря заказа хуже любой ошибки. */
 function save(){
-  if(LOAD_FAILED) return false;      /* не затираем то, что не смогли прочитать */
+  if(LOAD_FAILED){                   /* не затираем то, что не смогли прочитать */
+    try{ toast('⚠️ Не сохранено: сначала восстановите копию (Настройки)', 3500); }catch(_){}
+    return false;
+  }
   const raw = JSON.stringify(S);
   try{
     if(HAS_LS) localStorage.setItem(KEY, raw); else mem = raw;
@@ -546,6 +558,7 @@ const $  = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2,7);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const jsq = s => esc(JSON.stringify(String(s == null ? '' : s)));   /* безопасная строка внутри onclick */
 const nv = x => (x === 0 || x == null || x === '') ? '' : x;
 
 /* даты — обычные строки 'ГГГГ-ММ-ДД', сравниваются напрямую, без часовых поясов */
@@ -606,7 +619,8 @@ const dressReservations = id => holdB()
 function ownerCut(b){
   const d = dressById(b.dressId);
   if(!d || d.ownership !== 'partner') return 0;
-  return Math.min(num(b.price), Math.max(0, num(d.ownerFee)));
+  const fee = b.ownerFee != null ? num(b.ownerFee) : num(d.ownerFee);
+  return Math.min(num(b.price), Math.max(0, fee));
 }
 const myCut = b => num(b.price) - ownerCut(b);
 const balance  = b => Math.max(0, num(b.price) - num(b.paidTotal));
@@ -619,11 +633,11 @@ function payState(b){
 /* ---- ЖУРНАЛ ПЛАТЕЖЕЙ ----
    Каждое полученное движение денег — отдельная запись с датой.
    Имя клиентки и платье дублируются внутрь, чтобы запись пережила удаление заказа. */
-const PKIND = { deposit:'Задаток', rest:'Доплата', full:'Оплата', refund:'Возврат при отмене заказа' };
-function addPayment(b, amount, kind){
+const PKIND = { deposit:'Задаток', rest:'Доплата', full:'Оплата', refund:'Возврат при отмене заказа', correction:'Исправление суммы' };
+function addPayment(b, amount, kind, date){
   if(!amount) return;
   const d = dressById(b.dressId);
-  S.payments.push({ id: uid(), bookingId: b.id, date: TODAY, amount: num(amount), kind,
+  S.payments.push({ id: uid(), bookingId: b.id, date: date || TODAY, amount: num(amount), kind,
     clientName: cName(b), clientId: b.clientId, clientPhone: b.clientPhone,
     dressId: b.dressId, dressName: d ? d.name : '' });
 }
@@ -658,7 +672,7 @@ function findClient(phone, insta){
   hits.sort((a,b) => b.dateOut.localeCompare(a.dateOut));
   const last = hits[0];
   return { name:last.clientName, phone:last.clientPhone, insta:last.clientInsta,
-           idPhoto: (hits.find(x => x.idPhoto) || {}).idPhoto || null,
+           idPhoto: (() => { const h = hits.find(x => x.idPhoto); return h ? (PH[idKey(h.id)] || null) : null; })(),
            n:hits.length, sum:hits.reduce((s,b) => s + num(b.price), 0), last:last.dateOut };
 }
 
@@ -903,6 +917,7 @@ function readPhoto(file, cb, maxPx, q){
    ============================================================ */
 let showIns = false, openList = {};
 let TAB = 'today', homeTab = 'ord', bookFilter = 'reserved', wardFilter = 'all', period = 'm';
+let wardDate = null;   /* { o, bk } — показать платья, свободные на эти даты */
 
 /* Раскрытие списка не должно прокручивать страницу: она уже смотрит на этот список. */
 function keepScroll(fn){
@@ -927,7 +942,7 @@ function toTop(){
 }
 /* Подпись у кнопки, чтобы не гадать, что она добавит.
    На «Клиентах» её нет: клиентка заводится сама из примерки или заказа. */
-const FAB = { today:'Примерка', book:'Примерка', ward:'Новое платье', money:'Расход' };
+const FAB = { today:'Добавить', book:'Добавить', ward:'Новое платье', money:'Расход' };
 function drawFab(){
   const b = document.getElementById('fab'), l = document.getElementById('fabLbl');
   if(!b || !l) return;
@@ -951,10 +966,17 @@ function fabAction(){
   if(TAB === 'cli')   return;                /* клиентки заводятся сами */
   if(TAB === 'ward')  return dressForm();
   if(TAB === 'money') return expenseForm();
-  /* Заказ рождается только из примерки, поэтому выбирать больше не из чего */
-  return fittingForm();
+  /* заказ можно завести сразу, без примерки (звонок, Директ, клиентка у двери) */
+  openSheet(`<h3>Добавить</h3><div style="height:12px"></div>
+    <button class="btn" onclick="closeSheet();setTimeout(() => bookingForm(null, null), 280)">👗 Новый заказ</button><div style="height:9px"></div>
+    <button class="btn ghost" onclick="closeSheet();setTimeout(() => fittingForm(), 280)">✂️ Примерка</button><div style="height:9px"></div>
+    <button class="btn ghost" onclick="closeSheet();setTimeout(() => expenseForm(), 280)">💸 Расход</button><div style="height:9px"></div>
+    <button class="btn ghost" onclick="closeSheet()">Отмена</button>`);
 }
-function renderAll(){ renderToday(); renderBookings(); renderClients(); renderWardrobe(); renderMoney(); renderBadges(); }
+/* рисуем только открытый экран — остальные перерисуются при переходе на них (go → renderAll) */
+const RENDER = { today: () => renderToday(), book: () => renderBookings(), cli: () => renderClients(),
+                 ward: () => renderWardrobe(), money: () => renderMoney() };
+function renderAll(){ (RENDER[TAB] || RENDER.today)(); renderBadges(); }
 /* красные счётчики на вкладках — единственное «уведомление», которое приложение может показать само */
 function renderBadges(){
   const a = attention();
@@ -1083,7 +1105,7 @@ function renderToday(){
   } else {
     const fblock = (title, arr) => arr.length
       ? `<div class="sect"><h2 class="day">${title} · <b>${arr.length}</b></h2></div>
-         <div class="card" style="padding:2px 15px">${arr.map(fitRow).join('')}</div>` : '';
+         <div class="card" style="padding:2px 15px">${arr.map(f => fitRow(f)).join('')}</div>` : '';
     h += fblock('Сегодня', fToday);
     h += fblock('Завтра', fTomor);
     h += fblock('Следующие 5 дней', fLater);
@@ -1326,7 +1348,7 @@ function renderBookings(){
         <div style="display:flex;gap:11px;align-items:center;margin-bottom:8px"
              ${one ? `onclick="bookingSheet('${one}')"` : 'style="cursor:default"'}>
           ${thumb(d)}<div class="grow"><div class="nm">${esc(d?d.name:'—')}</div>
-          <div class="code">${esc(d?d.name:'—')} · ${arr.length} ${plural(arr.length,'бронь','брони','броней')}</div></div></div>` +
+          <div class="code">${esc(d&&d.code?d.code:'')}${d&&d.code?' · ':''}${arr.length} ${plural(arr.length,'бронь','брони','броней')}</div></div></div>` +
         /* тот же язык чипов, что и в остальных списках: «задаток есть» здесь
            был бы всегда истиной — во вкладке «Бронь» неподтверждённых нет */
         arr.map(b => `<div class="per" onclick="bookingSheet('${b.id}')">
@@ -1431,7 +1453,7 @@ function renderClients(){
         ${tail ? `<div class="tiny" style="margin-top:5px">${tail}</div>` : ''}
       </div>
       ${wa ? `<button class="fbtn" onclick="event.stopPropagation();waOpen('${wa}')">WhatsApp</button>`
-           : ins ? `<button class="fbtn" onclick="event.stopPropagation();igOpen('${esc(ins)}')">Instagram</button>` : ''}
+           : ins ? `<button class="fbtn" onclick="event.stopPropagation();igOpen(${jsq(ins)})">Instagram</button>` : ''}
     </div>`;
   }).join('') + '</div>';
 }
@@ -1550,7 +1572,10 @@ function renderWardrobe(){
   const wc = {}; ['available','reserved','rented','inactive'].forEach(k => wc[k] = 0);
   S.dresses.forEach(d => { const st = liveStatus(d); if(wc[st] !== undefined) wc[st]++; });
   wc.all = S.dresses.length - wc.inactive;
-  $('#wardFilters').innerHTML = Object.keys(WF).map(f =>
+  $('#wardFilters').innerHTML =
+    `<button class="fbtn ${wardDate?'on':''}" onclick="wardDateForm()">📆 ${wardDate ? fmtDate(wardDate.o) + (wardDate.bk !== wardDate.o ? '–' + fmtDate(wardDate.bk) : '') : 'На дату'}</button>` +
+    (wardDate ? `<button class="fbtn" onclick="wardDate=null;renderWardrobe()">✕</button>` : '') +
+    Object.keys(WF).map(f =>
     (f === 'inactive' && !wc.inactive) ? '' :
     `<button class="fbtn ${wardFilter===f?'on':''}" onclick="wardFilter='${f}';renderWardrobe();toTop()">${
       WF[f]}${wc[f]?' · '+wc[f]:''}</button>`).join('');
@@ -1559,10 +1584,13 @@ function renderWardrobe(){
   const live = S.dresses.map(d => ({ d, st: liveStatus(d) }))
     .filter(x => !q || [x.d.name, x.d.code, x.d.color, x.d.size].some(v => String(v||'').toLowerCase().includes(q)));
   /* снятые с проката не мешаются в общем списке — у них своя вкладка */
-  const shown = live.filter(x => wardFilter === 'all' ? x.st !== 'inactive' : x.st === wardFilter);
+  const shown = wardDate
+    ? live.filter(x => x.st !== 'inactive' && !findClash(x.d.id, wardDate.o, wardDate.bk))
+    : live.filter(x => wardFilter === 'all' ? x.st !== 'inactive' : x.st === wardFilter);
   const act = wc.all, free = wc.available;
-  $('#wardSub').textContent = `${act} ${plural(act,'платье','платья','платьев')} · ${free} свободно`
-    + (wc.inactive ? ` · ${wc.inactive} снято` : '');
+  $('#wardSub').textContent = wardDate
+    ? `Свободны на ${fmtDate(wardDate.o)}${wardDate.bk !== wardDate.o ? '–' + fmtDate(wardDate.bk) : ''}: ${shown.length} из ${act}`
+    : `${act} ${plural(act,'платье','платья','платьев')} · ${free} свободно` + (wc.inactive ? ` · ${wc.inactive} снято` : '');
 
   if(!S.dresses.length){
     $('#wardBody').innerHTML = `<div class="empty"><div class="t">Гардероб пуст</div>
@@ -1589,6 +1617,22 @@ function renderWardrobe(){
         ${res.length ? `<div class="tiny" style="color:var(--brass);margin-top:3px">${res.length} ${plural(res.length,'бронь','брони','броней')}</div>` : ''}
       </div></button>`;
   }).join('') + '</div>';
+}
+
+function wardDateForm(){
+  const o = wardDate ? wardDate.o : TODAY, bk = wardDate ? wardDate.bk : addDays(TODAY, 2);
+  openSheet(`<h3>Какие платья свободны?</h3><div style="height:12px"></div>
+    <div class="two">
+      <div class="field"><label>С</label><input id="wd_o" type="date" value="${o}"></div>
+      <div class="field"><label>По</label><input id="wd_b" type="date" value="${bk}"></div></div>
+    <button class="btn" onclick="applyWardDate()">Показать</button><div style="height:9px"></div>
+    <button class="btn ghost" onclick="closeSheet()">Отмена</button>`);
+}
+function applyWardDate(){
+  const o = val('wd_o'), bk = val('wd_b') || val('wd_o');
+  if(!o) return toast('Укажите дату');
+  if(bk < o) return toast('Вторая дата раньше первой');
+  wardDate = { o, bk }; wardFilter = 'all'; closeSheet(); renderWardrobe(); toTop();
 }
 
 /* ---------------- АНАЛИТИКА ---------------- */
@@ -1837,7 +1881,7 @@ function dressForm(id){
     <div class="field"><label>Чьё платье</label>
       <select id="f_own" onchange="toggleOwner()">
         <option value="own" ${own?'selected':''}>Моё</option>
-        <option value="partner" ${!own?'selected':''}>Чужое, беру процент</option></select></div>
+        <option value="partner" ${!own?'selected':''}>Чужое, плачу владелице</option></select></div>
     <div id="ownBlock" style="display:${own?'block':'none'}"><div class="two">
       <div class="field"><label>Материалы, ₼</label><input id="f_mat" type="number" inputmode="decimal" value="${d?nv(d.costMat):''}" placeholder="100"></div>
       <div class="field"><label>Пошив, ₼</label><input id="f_sew" type="number" inputmode="decimal" value="${d?nv(d.costSew):''}" placeholder="100"></div></div></div>
@@ -1921,7 +1965,8 @@ function dressSheet(id){
         <span class="tiny" style="flex:none;color:${b.status==='out'?'var(--alert)':'var(--brass)'}">${b.status==='out'?'у клиента':'бронь'}</span>
       </div>`).join('') + '</div>' : ''}
     <div style="height:8px"></div>
-    ${st==='inactive'?`<button class="btn" onclick="reactivate('${id}')">Вернуть в прокат</button><div style="height:9px"></div>`:''}
+    ${st==='inactive'?`<button class="btn" onclick="reactivate('${id}')">Вернуть в прокат</button><div style="height:9px"></div>`
+      :`<button class="btn" onclick="closeSheet();setTimeout(() => bookingForm(null, '${id}'), 280)">Забронировать</button><div style="height:9px"></div>`}
     ${bs.length?`<button class="btn ghost" onclick="toggleHistory('${id}')" id="histBtn">История заказов · ${bs.length}</button>
       <div id="histBox"></div><div style="height:9px"></div>`:''}
     <div class="btnrow">
@@ -2266,7 +2311,7 @@ function bookingForm(id, preset){
     ${b ? `<div class="field"><label>Оплачено всего, ₼</label><input id="b_paid" type="number" inputmode="decimal" value="${nv(b.paidTotal)}" placeholder="0" oninput="syncPay()"></div>` : ''}
     <div id="payHint"></div>
     <div class="field"><label>Заметки</label><textarea id="b_notes">${esc(b?b.notes:'')}</textarea></div>
-    <button class="btn" onclick="saveBooking(${id?`'${id}'`:'null'})">Сохранить</button>
+    <div class="savebar"><button class="btn" onclick="saveBooking(${id?`'${id}'`:'null'})">Сохранить</button></div>
     <div style="height:9px"></div><button class="btn ghost" onclick="closeSheet()">Отмена</button>`);
   drawDressSlot(); drawID(); setDep(bDepPaid ? 1 : 0);
   fillFromDress();                 /* платье могло прийти из карточки или примерки */
@@ -2372,7 +2417,7 @@ function lookupClient(){
   box.innerHTML = `<div class="suggest"><b>${esc(hit.name)}</b> — постоянная клиентка.
     ${nOrders(hit.n)} на ${azn(hit.sum)} ₼, последний ${fmtDate(hit.last)}.
     Данные подставлены${hit.idPhoto ? ', удостоверение тоже' : ''}.<br>
-    <span class="go" onclick="notThisClient('${esc(key)}')">Это другая клиентка →</span></div>`;
+    <span class="go" onclick="notThisClient(${jsq(key)})">Это другая клиентка →</span></div>`;
   haptic();
 }
 function notThisClient(key){
@@ -2394,7 +2439,7 @@ function drawID(){
 function pickID(inp){
   const f = inp.files && inp.files[0]; if(!f) return;
   readPhoto(f, data => { if(!data) return toast('Не удалось прочитать файл');
-    bIdPhoto = data; drawID(); toast('Фото добавлено'); haptic(); }, 620, 0.55);
+    bIdPhoto = data; drawID(); toast('Фото добавлено'); haptic(); }, 1200, 0.7);
   inp.value = '';
 }
 function dropID(){ bIdPhoto = null; drawID(); }
@@ -2448,6 +2493,7 @@ function saveBooking(id){
   const price = num(val('b_price'));
   mark('b_client', !name); mark('b_phone', !phone); mark('b_price', price <= 0);
   if(!bDress) return toast('Выберите платье');
+  if(!o || !bk) return toast('Укажите даты выдачи и возврата');
   if(bk < o) return toast('Дата возврата раньше даты выдачи');
   if(!name || !phone) return toast('Заполните имя и телефон');
   if(price <= 0) return toast('Цена должна быть больше нуля');
@@ -2456,7 +2502,9 @@ function saveBooking(id){
   const dep = Math.max(0, num(val('b_dep')));
   const pe = document.getElementById('b_paid');
   const paid = Math.max(0, pe ? num(pe.value) : (bDepPaid ? dep : 0));
-  const rec = { id: id || uid(), dressId: bDress, dateOut: o, dateBack: bk,
+  const dd = dressById(bDress);
+  /* правка не должна терять отмену, удержанный задаток и прочие поля — дополняем старую запись */
+  const rec = Object.assign({}, old || {}, { id: id || uid(), dressId: bDress, dateOut: o, dateBack: bk,
     clientName: name, clientPhone: phone, clientInsta: val('b_insta').replace(/^@/,''),
     clientId: ensureClient({ clientName:name, clientPhone:phone, clientInsta:val('b_insta') }),
     idPhoto: bIdPhoto ? 1 : 0,
@@ -2464,12 +2512,15 @@ function saveBooking(id){
     paidTotal: Math.min(paid, price),
     notes: val('b_notes'), migPaid: true,      /* учтён сразу, миграция его не тронет */
     /* новый заказ всегда бронь — выдать можно только после полной оплаты */
-    status: old ? old.status : 'reserved' };
+    status: old ? old.status : 'reserved',
+    ownerFee: old && old.dressId === bDress && old.ownerFee != null ? old.ownerFee
+      : (dd && dd.ownership === 'partner' ? num(dd.ownerFee) : 0) });
   const i = S.bookings.findIndex(x => x.id === id);
   const before = old ? num(old.paidTotal) : 0;
   if(i > -1) S.bookings[i] = rec; else S.bookings.push(rec);
   const delta = num(rec.paidTotal) - before;
   if(delta > 0) addPayment(rec, delta, before === 0 ? (delta >= num(rec.price) ? 'full' : 'deposit') : 'rest');
+  if(delta < 0) addPayment(rec, delta, 'correction');   /* сумма уменьшена — журнал платежей должен совпадать */
   if(window._fromFit){
     const f = fitById(window._fromFit);
     /* Заказ создан — решение принято, в «Думают» ей больше не место. */
@@ -2499,7 +2550,7 @@ function bookingSheet(id){
     <div class="card" style="padding:2px 14px;margin-bottom:12px">
       <div class="row" ${d?`onclick="jumpDress('${d.id}')"`:''}>${thumb(d)}
         <div class="grow"><div class="nm">${esc(d?d.name:'—')}</div>
-        <div class="code">${esc(d?d.name:'—')}</div></div></div></div>
+        <div class="code">${esc(d&&d.code?d.code:'')}${d&&d.size?(d.code?' · ':'')+esc(d.size):''}</div></div></div></div>
     <div class="card">
       <div class="kv"><span>Выдача</span><span class="v" style="font-size:15px">${fmtLong(b.dateOut)}</span></div>
       <div class="kv"><span>Возврат</span><span class="v" style="font-size:15px;${late?'color:var(--alert)':''}">${fmtLong(b.dateBack)}</span></div>
@@ -2524,8 +2575,8 @@ function bookingSheet(id){
         <div class="tiny" style="margin-top:3px" id="idHint">нажмите, чтобы увеличить</div></div>
       </div></div>`:''}
     ${b.notes?`<div class="card tight"><div class="lbl">Заметки</div><div style="margin-top:5px;font-size:14.5px">${esc(b.notes)}</div></div>`:''}
-    ${b.status !== 'cancelled' && !b.depositPaid?`<button class="btn" onclick="takeDeposit('${id}')">Задаток получен</button><div style="height:9px"></div>`:''}
-    ${b.status !== 'cancelled' && left>0&&b.depositPaid?`<button class="btn" onclick="payFull('${id}')">Доплатила ${azn(left)} ₼</button><div style="height:9px"></div>`:''}
+    ${b.status !== 'cancelled' && !b.depositPaid?`<button class="btn" onclick="paySheet('${id}','deposit')">Задаток получен</button><div style="height:9px"></div>`:''}
+    ${b.status !== 'cancelled' && left>0&&b.depositPaid?`<button class="btn" onclick="paySheet('${id}','rest')">Принять оплату · осталось ${azn(left)} ₼</button><div style="height:9px"></div>`:''}
     ${b.status==='reserved' ? (canHandOut(b)
         ? `<button class="btn go" onclick="markOut('${id}')">Выдать клиенту</button><div style="height:9px"></div>`
         : `<button class="btn blocked" disabled>Выдать клиенту</button>
@@ -2534,14 +2585,14 @@ function bookingSheet(id){
         ? `<button class="btn go" onclick="markReturned('${id}')">Принять возврат</button><div style="height:9px"></div>`
         : `<button class="btn blocked" disabled>Принять возврат</button>
            <div class="hint">Остаток ${azn(left)} ₼ не оплачен — примите оплату перед возвратом</div>`) : ''}
-    ${b.status === 'reserved' || b.status === 'out'
+    ${b.status === 'reserved'
       ? `<button class="btn danger" onclick="closeSheet();cancelForm('${id}')">Отменить заказ</button><div style="height:9px"></div>` : ''}
     ${b.status === 'cancelled' && num(b.keptAmount)
       ? `<div class="note">Задаток ${azn(b.keptAmount)} ₼ остался вам · отменён ${fmtDate(b.cancelDate)}</div>` : ''}
     ${b.status === 'cancelled' && !num(b.keptAmount)
       ? `<div class="note">Отменён ${fmtDate(b.cancelDate)} · деньги возвращены</div>` : ''}
     <div class="btnrow">
-      <button class="btn ghost" onclick="closeSheet();bookingForm('${id}')">Изменить</button>
+      ${b.status !== 'cancelled' ? `<button class="btn ghost" onclick="closeSheet();bookingForm('${id}')">Изменить</button>` : ''}
       <button class="btn danger" onclick="delBooking('${id}')">Удалить</button></div>`);
 }
 /* Разворачивается на месте, а не в новой вкладке — иначе некуда нажать, чтобы свернуть. */
@@ -2573,6 +2624,52 @@ const payFull = id => upd(id, b => {
   addPayment(b, add, was0(b) ? 'full' : 'rest');
 });
 const was0 = b => !S.payments.some(p => p.bookingId === b.id);
+/* Окно оплаты: сумма (можно часть) и настоящая дата — чтобы деньги попадали в правильный месяц */
+function paySheet(id, kind){
+  const b = S.bookings.find(x => x.id === id); if(!b) return;
+  if(kind === 'deposit'){
+    const c = findClash(b.dressId, b.dateOut, b.dateBack, b.id);
+    if(c) return toast('Эти даты уже заняты: ' + cName(c) + ' · ' + fmtDate(c.dateOut), 4200);
+  }
+  const left = balance(b);
+  const def = kind === 'deposit' ? Math.min(left, Math.max(num(b.deposit) - num(b.paidTotal), 0) || num(b.deposit)) : left;
+  closeSheet();
+  setTimeout(() => openSheet(`
+    <h3>${kind === 'deposit' ? 'Задаток' : 'Оплата'}</h3><div style="height:10px"></div>
+    <div class="note">${esc(cName(b))} · цена ${azn(b.price)} ₼ · уже оплачено ${azn(b.paidTotal)} ₼ · осталось ${azn(left)} ₼</div>
+    <div class="two">
+      <div class="field"><label>Сумма, ₼ <i>*</i></label><input id="p_amt" type="number" inputmode="decimal" value="${nv(def)}"></div>
+      <div class="field"><label>Дата получения</label><input id="p_date" type="date" value="${TODAY}" max="${TODAY}"></div></div>
+    <div class="savebar"><button class="btn" onclick="savePay('${id}','${kind}')">Сохранить</button></div>
+    <div style="height:9px"></div><button class="btn ghost" onclick="closeSheet()">Отмена</button>`), 280);
+}
+function savePay(id, kind){
+  const b = S.bookings.find(x => x.id === id); if(!b) return;
+  const amt = num(val('p_amt')), date = val('p_date') || TODAY;
+  if(amt <= 0) return toast('Введите сумму');
+  if(date > TODAY) return toast('Дата не может быть в будущем');
+  const add = Math.min(amt, Math.max(0, num(b.price) - num(b.paidTotal)));
+  if(add <= 0) return toast('Заказ уже оплачен полностью');
+  const first = was0(b);
+  b.paidTotal = num(b.paidTotal) + add; b.depositPaid = true;
+  const kindNow = kind === 'deposit' ? 'deposit' : (num(b.paidTotal) >= num(b.price) && first ? 'full' : first ? 'deposit' : 'rest');
+  addPayment(b, add, kindNow, date);
+  save(); closeSheet(); renderAll(); haptic();
+  toast(add < amt ? 'Записано ' + azn(add) + ' ₼ (больше цены принять нельзя)' : 'Оплата записана', 3000);
+}
+/* «Отменить» на несколько секунд после выдачи и возврата */
+function undoToast(msg, revert){
+  let el = document.getElementById('undoBar');
+  if(!el){
+    el = document.createElement('div'); el.id = 'undoBar';
+    el.style.cssText = 'position:fixed;left:12px;right:12px;bottom:calc(86px + env(safe-area-inset-bottom));z-index:60;background:#231315;color:#FFFAF8;border-radius:14px;padding:6px 8px 6px 16px;display:flex;align-items:center;gap:10px;font-size:15px;box-shadow:0 6px 20px rgba(0,0,0,.25)';
+    document.body.appendChild(el);
+  }
+  el.innerHTML = '<span style="flex:1">' + esc(msg) + '</span><button style="background:none;border:0;color:#F0C987;font-weight:700;font-size:15px;min-height:44px;padding:0 10px">Отменить</button>';
+  el.style.display = 'flex';
+  el.querySelector('button').onclick = () => { revert(); save(); renderAll(); el.style.display = 'none'; toast('Отменено'); haptic(); };
+  clearTimeout(window._undoT); window._undoT = setTimeout(() => { el.style.display = 'none'; }, 6000);
+}
 
 /* ПРАВИЛО 1: без задатка платье из дома не уходит */
 function markOut(id){
@@ -2583,7 +2680,8 @@ function markOut(id){
   if(balance(b) > 0) return toast('Сначала примите остаток ' + azn(balance(b)) + ' ₼');
   const h = heldBy(b);
   if(h) return toast('Платье ещё у ' + (h.clientName || 'другой клиентки'), 3200);
-  b.status = 'out'; save(); closeSheet(); renderAll(); toast('Выдано'); haptic();
+  b.status = 'out'; save(); closeSheet(); renderAll(); haptic();
+  undoToast('Выдано: ' + cName(b), () => { b.status = 'reserved'; });
 }
 /* ПРАВИЛО 2: возврат принимается только после полной оплаты */
 function markReturned(id){
@@ -2591,7 +2689,8 @@ function markReturned(id){
   if(b.status !== 'out') return toast('Платье не выдано');
   if(!canTakeBack(b)) return toast('Сначала примите остаток ' + azn(balance(b)) + ' ₼');
   b.status = 'returned';
-  save(); closeSheet(); renderAll(); toast('Платье принято'); haptic();
+  save(); closeSheet(); renderAll(); haptic();
+  undoToast('Платье принято: ' + cName(b), () => { b.status = 'out'; });
 }
 function delBooking(id){
   const pays = S.payments.filter(p => p.bookingId === id);
@@ -2688,11 +2787,13 @@ function applyRange(){
 /* ---------------- РАСХОДЫ ---------------- */
 function expenseForm(id){
   const e = id ? S.expenses.find(x => x.id === id) : null;
+  if(e && e.auto) return toast('Эта строка обновляется автоматически из рекламного кабинета Meta', 3500);
   openSheet(`
     <h3>${e ? 'Изменить расход' : 'Новый расход'}</h3><div style="height:14px"></div>
     <div class="field"><label>Категория</label><select id="e_cat">
       ${['ads','mat','other'].map(c=>`<option value="${c}" ${e&&e.cat===c?'selected':''}>${L[c]}</option>`).join('')}
     </select></div>
+    <div class="tiny" style="margin:-6px 0 12px;line-height:1.45">Реклама в Instagram (Meta) записывается сама — сюда только другая реклама (блогеры и т.п.).</div>
     <div class="two">
       <div class="field"><label>Сумма, ₼ <i>*</i></label><input id="e_amt" type="number" inputmode="decimal" value="${e?nv(e.amount):''}" placeholder="400" oninput="expHint()"></div>
       <div class="field"><label>Дата <i>*</i></label><input id="e_date" type="date" value="${e?e.date:TODAY}" onchange="expHint()"></div></div>
@@ -2735,11 +2836,17 @@ function saveExpense(id){
   if(i > -1) S.expenses[i] = rec; else S.expenses.push(rec);
   save(); closeSheet(); renderAll(); toast('Сохранено'); haptic();
 }
-function delExpense(id){ S.expenses = S.expenses.filter(x => x.id !== id);
+function delExpense(id){ if(!confirm('Удалить этот расход?')) return;
+  S.expenses = S.expenses.filter(x => x.id !== id);
   save(); closeSheet(); renderAll(); toast('Удалено'); }
 
 /* ---------------- НАСТРОЙКИ ---------------- */
 function openSettings(){
+  setTimeout(() => {   /* защищает ли iPhone память приложения от автоочистки */
+    const el = document.getElementById('persistInfo');
+    if(el && navigator.storage && navigator.storage.persisted)
+      navigator.storage.persisted().then(p => { el.innerHTML = '<br>Защита памяти от автоочистки: <b>' + (p ? 'включена' : 'нет') + '</b>.'; }).catch(() => {});
+  }, 50);
   const kb = (new Blob([JSON.stringify(S)]).size / 1024).toFixed(0);
   const ph = Object.keys(PH).length;
   const mb = (Object.values(PH).reduce((s,v) => s + v.length, 0) / 1048576).toFixed(1);
@@ -2761,19 +2868,48 @@ function openSettings(){
     <div class="field"><label>Кэшбэк за фото со свадьбы, ₼</label>
       <input id="st_cb" type="number" inputmode="decimal" value="${num(S.settings.cashback)||15}"
              onchange="S.settings.cashback=Math.max(0,num(this.value));save()"></div>
+    ${archiveHTML()}
     <div class="sect"><h2>Место</h2></div>
     <div class="card">
       <div class="kv"><span>Записи</span><span class="v" style="font-size:15px">${kb} КБ</span></div>
       <div class="kv"><span>Фотографии</span><span class="v" style="font-size:15px">${ph} шт · ${mb} МБ</span></div>
       <div class="kv"><span>Хранилище фото</span><span class="v" style="font-size:15px;color:${DB_OK?'var(--sage)':'var(--alert)'}">${DB_OK?'в порядке':'недоступно'}</span></div>
     </div>
-    <div class="tiny" style="margin-top:-4px;line-height:1.45">Фотографии лежат отдельно и места хватит на тысячи снимков.</div>
+    <div class="tiny" style="margin-top:-4px;line-height:1.45">Фотографии лежат отдельно и места хватит на тысячи снимков.
+      Не удаляйте иконку приложения с экрана: вместе с ней iPhone стирает данные на телефоне (копия в облаке останется).
+      <span id="persistInfo"></span></div>
     <div style="height:22px"></div>
     <button class="btn danger" onclick="resetAll()">Удалить все данные</button><div style="height:9px"></div>
     <button class="btn ghost" onclick="closeSheet()">Закрыть</button>
     <div class="tiny" style="text-align:center;margin-top:16px;font-family:var(--mono)">Версия ${VERSION}</div>`);
 }
 
+function archiveHTML(){
+  const A = S.archive || { bookings: [], fittings: [] };
+  const rows = A.bookings.map(b => ({ kind: 'b', id: b.id, d: b.dateOut, t: cName(b) + ' · ' + ((dressById(b.dressId) || {}).name || ''), why: b.why }))
+    .concat(A.fittings.map(f => ({ kind: 'f', id: f.id, d: f.date, t: (f.clientName || '—') + ' · примерка', why: f.why })))
+    .sort((a, b) => (b.d || '').localeCompare(a.d || '')).slice(0, 30);
+  if(!rows.length) return '';
+  return `<div class="sect"><h2>Архив · ${A.bookings.length + A.fittings.length}</h2></div>
+    <div class="card" style="padding:4px 14px">${rows.map(r => `<div class="kv"><span>${fmtDate(r.d)} · ${esc(r.t)}<br><span class="tiny">${esc(r.why || '')}</span></span>
+      <button class="fbtn" onclick="restoreArchived('${r.kind}','${r.id}')">Вернуть</button></div>`).join('')}</div>
+    <div class="tiny" style="margin-top:-4px;line-height:1.45">Сюда автоматически убираются брони без задатка с прошедшей датой и «Думает» старше недели. Ничего не удаляется.</div>`;
+}
+function restoreArchived(kind, id){
+  const A = S.archive; if(!A) return;
+  if(kind === 'b'){
+    const b = A.bookings.find(x => x.id === id); if(!b) return;
+    A.bookings = A.bookings.filter(x => x.id !== id);
+    delete b.archivedAt; delete b.why; b.keep = true; S.bookings.push(b);
+    A.payments.filter(p => p.bookingId === id).forEach(p => { delete p.archivedAt; S.payments.push(p); });
+    A.payments = A.payments.filter(p => p.bookingId !== id);
+  } else {
+    const f = A.fittings.find(x => x.id === id); if(!f) return;
+    A.fittings = A.fittings.filter(x => x.id !== id);
+    delete f.archivedAt; delete f.why; f.keep = true; S.fittings.push(f);
+  }
+  save(); openSettings(); renderAll(); toast('Возвращено'); haptic();
+}
 function exportData(){
   /* фото лежат отдельно — в копию их надо вложить, иначе она бесполезна */
   const snap = JSON.parse(JSON.stringify(S));
@@ -2793,6 +2929,7 @@ function exportData(){
 }
 function importData(inp){
   const f = inp.files && inp.files[0]; if(!f) return;
+  if(!confirm('Заменить все данные на телефоне данными из файла «' + f.name + '»?')){ inp.value = ''; return; }
   const fr = new FileReader();
   fr.onload = () => {
     try{
@@ -2811,6 +2948,8 @@ function importData(inp){
         x.ownerFee = x.ownership === 'partner'
           ? Math.round(num(x.rentPrice) * (100 - num(x.keepPct || 50)) / 100) : 0;
                                if(x.active === undefined) x.active = true; });
+      LOAD_FAILED = false;           /* файл прочитан целиком — снова можно сохранять */
+      const bn = document.getElementById('loadFailBanner'); if(bn) bn.remove();
       save(); closeSheet(); renderAll();
       migratePhotos().then(() => { renderAll(); toast('Восстановлено'); });
     }catch(e){ toast('Не удалось прочитать файл'); }
@@ -2826,6 +2965,7 @@ function resetAll(){
 }
 
 /* ---------------- СТАРТ ---------------- */
+if(!S.archive) S.archive = { bookings: [], fittings: [], payments: [] };
 migratePayments();
 buildClients(S);                 /* здесь ckey/uid/TODAY уже существуют */
 /* Бронь без задатка, у которой прошла дата выдачи, — это не заказ, а забытое намерение.
@@ -2835,12 +2975,13 @@ buildClients(S);                 /* здесь ckey/uid/TODAY уже сущес�
 
   /* Бронь без задатка с прошедшей датой — не заказ, а забытое намерение.
      Убираем сама, но только если по ней не проходило денег. */
-  const dead = S.bookings.filter(b => b.status === 'reserved' && !b.depositPaid &&
+  const dead = S.bookings.filter(b => b.status === 'reserved' && !b.depositPaid && !b.keep &&
     b.dateOut < TODAY && !S.payments.some(p => p.bookingId === b.id) && !num(b.paidTotal));
   if(dead.length){
     const ids = new Set(dead.map(b => b.id));
     S.bookings = S.bookings.filter(b => !ids.has(b.id));
-    dead.forEach(b => setPhoto(idKey(b.id), null));
+    /* не удаляем, а убираем в архив (Настройки → Архив) — фото удостоверения остаётся при нём */
+    dead.forEach(b => S.archive.bookings.push(Object.assign({}, b, { archivedAt: TODAY, why: 'бронь без задатка, дата прошла' })));
     msg.push(dead.length + ' ' + plural(dead.length,'бронь','брони','броней') + ' без задатка');
   }
 
@@ -2850,21 +2991,23 @@ buildClients(S);                 /* здесь ckey/uid/TODAY уже сущес�
   if(orphan.length){
     const oids = new Set(orphan.map(p => p.id));
     S.payments = S.payments.filter(p => !oids.has(p.id));
+    orphan.forEach(p => S.archive.payments.push(Object.assign({}, p, { archivedAt: TODAY })));
     msg.push(orphan.length + ' ' + plural(orphan.length,'платёж','платежа','платежей') + ' от удалённых заказов');
   }
 
   /* «Думает» дольше недели — решение так и не пришло. */
-  const stale = S.fittings.filter(f => f.status === 'thinking' && !f.bookingId &&
+  const stale = S.fittings.filter(f => f.status === 'thinking' && !f.bookingId && !f.keep &&
     diffDays(f.date, TODAY) > 7);
   if(stale.length){
     const ids = new Set(stale.map(f => f.id));
     S.fittings = S.fittings.filter(f => !ids.has(f.id));
+    stale.forEach(f => S.archive.fittings.push(Object.assign({}, f, { archivedAt: TODAY, why: '«Думает» больше недели' })));
     msg.push(stale.length + ' ' + plural(stale.length,'примерка','примерки','примерок') + ' из «Думают»');
   }
 
   if(!msg.length) return;
   save();
-  setTimeout(() => toast('Удалено: ' + msg.join(' и ') + ' — срок прошёл', 5000), 900);
+  setTimeout(() => toast('В архив: ' + msg.join(' и ') + ' (Настройки → Архив)', 5000), 900);
 })();
 /* возвращаемся туда, где она была: после ухода в WhatsApp iOS может перезапустить приложение */
 /* Всегда открываемся на главной. Вкладку внутри неё помним:
@@ -2878,8 +3021,35 @@ buildClients(S);                 /* здесь ckey/uid/TODAY уже сущес�
   renderAll(); go('today');
 })();
 window.PHOTOS_READY = initPhotos().then(() => renderAll()).catch(() => renderAll());
+/* Удостоверения не храним вечно: через 60 дней после возврата фото удаляется (и с телефона, и из облака) */
+const ID_KEEP_DAYS = 60;
+window.PHOTOS_READY.then(() => {
+  if(LOAD_FAILED || !DB_OK) return;
+  const lim = addDays(TODAY, -ID_KEEP_DAYS); let n = 0;
+  const drop = b => { setPhoto(idKey(b.id), null); b.idPhoto = 0; b.idPhotoRemoved = TODAY; n++; };
+  S.bookings.forEach(b => { if(b.status === 'returned' && b.idPhoto && b.dateBack && b.dateBack < lim) drop(b); });
+  ((S.archive && S.archive.bookings) || []).forEach(b => { if(b.idPhoto && b.archivedAt && b.archivedAt < lim) drop(b); });
+  if(n){ save(); renderAll(); }
+});
 /* iOS может выгрузить приложение, пока открыт WhatsApp — пишем на диск заранее */
-document.addEventListener('visibilitychange', () => { if(document.hidden) save(); });
+document.addEventListener('visibilitychange', () => {
+  if(document.hidden) return save();
+  if(iso() !== TODAY){ save(); location.reload(); }       /* наступил новый день — списки «сегодня» должны обновиться */
+});
+/* красная полоса, если данные не прочитались: редактировать нельзя, пока не восстановлена копия */
+if(LOAD_FAILED){
+  const bn = document.createElement('div'); bn.id = 'loadFailBanner';
+  bn.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:99;background:#A62A1F;color:#fff;padding:calc(10px + env(safe-area-inset-top)) 14px 10px;font-size:14.5px;line-height:1.4';
+  bn.innerHTML = '<b>Данные не прочитались.</b> Изменения НЕ сохраняются. Откройте Настройки → «Восстановить из облака» или «Восстановить из файла». ' +
+    '<button onclick="downloadCorrupt()" style="margin-top:6px;background:#fff;color:#A62A1F;border:0;border-radius:10px;padding:8px 12px;font-weight:700;min-height:40px">Скачать нечитаемые данные</button>';
+  document.body.appendChild(bn);
+}
+function downloadCorrupt(){
+  let r = ''; try{ r = localStorage.getItem(KEY + '.corrupt') || localStorage.getItem(KEY) || ''; }catch(e){}
+  const url = URL.createObjectURL(new Blob([r], { type: 'text/plain' })), a = document.createElement('a');
+  a.href = url; a.download = 'sakine-unreadable-' + TODAY + '.txt'; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 800);
+}
 window.addEventListener('pagehide', () => save());
 if('serviceWorker' in navigator)
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
@@ -3022,6 +3192,7 @@ const Cloud = (() => {
       for(let i = 0; i < entries.length; i += 4){
         await Promise.all(entries.slice(i, i + 4).map(async ([k, h]) => {
           const r = await api('GET', '/api/photo/' + h);
+          if(!r.ok && r.status === 404 && k.startsWith('id:')) return;   /* удостоверение уже удалено по сроку */
           if(!r.ok) throw new Error('photo ' + r.status);
           const data = await r.res.text();
           if(await sha(data) !== h) throw new Error('photo damaged');
@@ -3103,16 +3274,50 @@ const Cloud = (() => {
   }
   function syncNow(){ fails = 0; st.lastFp = null; mark(0); }
 
+  /* ---- расходы на рекламу Meta: сами, по месяцам, курс 1,70 ₼ за $ ----
+     Каждый месяц — одна строка «Реклама Meta (авто)», она обновляется при каждом открытии приложения.
+     Ручные строки «Реклама» удаляются один раз при первом подключении (чтобы не считать дважды). */
+  const AD_RATE = 1.7;
+  const monthEnd = m => { const [y, mo] = m.split('-').map(Number); return new Date(Date.UTC(y, mo, 0)).toISOString().slice(0, 10); };
+  async function adCosts(force){
+    if(!key() || !CAN || LOAD_FAILED) return;
+    const last = +(lsGet('atelier.cloud.adsAt') || 0);
+    if(!force && Date.now() - last < 5 * 60000) return;     /* не чаще раза в 5 минут */
+    let r;
+    try{ r = await api('GET', '/api/ads/monthly'); }catch(e){ return; }
+    if(!r.ok || !r.json || !Array.isArray(r.json.months)) return;
+    lsSet('atelier.cloud.adsAt', String(Date.now()));
+    let changed = false;
+    if(!S.settings.metaAdsAuto){
+      const before = S.expenses.length;
+      S.expenses = S.expenses.filter(e => !(e.cat === 'ads' && !e.auto));
+      S.settings.metaAdsAuto = TODAY; changed = true;
+      if(S.expenses.length !== before) setTimeout(() => toast('Реклама Meta теперь считается автоматически', 3500), 600);
+    }
+    for(const m of r.json.months){
+      if(!/^\d{4}-\d{2}$/.test(m.month)) continue;
+      const id = 'meta-' + m.month, usd = num(m.usd), amount = Math.round(usd * AD_RATE * 100) / 100;
+      const cur = S.expenses.find(e => e.id === id);
+      if(!amount){ if(cur){ S.expenses = S.expenses.filter(e => e.id !== id); changed = true; } continue; }
+      const to = m.month === TODAY.slice(0, 7) ? TODAY : monthEnd(m.month);
+      const rec = { id, cat: 'ads', amount, date: m.month + '-01', dateTo: to,
+        note: 'Реклама Meta (авто) · $' + usd.toFixed(2) + ' × ' + AD_RATE, auto: true };
+      if(!cur){ S.expenses.push(rec); changed = true; }
+      else if(cur.amount !== rec.amount || cur.dateTo !== rec.dateTo || cur.note !== rec.note){ Object.assign(cur, rec); changed = true; }
+    }
+    if(changed){ save(); renderAll(); }
+  }
+
   /* ---- подключаемся к приложению ---- */
   const _save = save;
   save = function(){ const ok = _save.apply(this, arguments); if(ok) mark(); return ok; };
   const _setPhoto = setPhoto;
   setPhoto = function(){ const p = _setPhoto.apply(this, arguments); p.then(() => mark(), () => {}); return p; };
   window.addEventListener('online', () => { fails = 0; mark(300); });
-  document.addEventListener('visibilitychange', () => { if(!document.hidden) mark(1500); });
-  Promise.resolve(window.PHOTOS_READY).catch(() => {}).then(() => { ready = true; mark(1500); });
+  document.addEventListener('visibilitychange', () => { if(!document.hidden){ mark(1500); adCosts(); } });
+  Promise.resolve(window.PHOTOS_READY).catch(() => {}).then(() => { ready = true; mark(1500); adCosts(true); });
 
-  return { mark, run, restore, connect, forget, pickDate, syncNow, settingsHTML, statusHTML, connected: () => !!key() && CAN };
+  return { mark, run, restore, connect, forget, pickDate, syncNow, settingsHTML, statusHTML, adCosts, connected: () => !!key() && CAN };
 })();
 </script>
 </body>
