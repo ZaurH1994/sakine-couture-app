@@ -1,0 +1,319 @@
+// Automatic Instagram Stories from existing posts and reels.
+// Plan once a day (5 slots), preview in Telegram 15 min before each slot with a Reject button,
+// publish automatically unless rejected.
+import { graph, IG_USER_ID } from "./meta.mjs";
+import { botStore, send, tg, bakuToday, addDays, getPeople } from "./telegram.mjs";
+import { loadLatest } from "./telegram.mjs";
+
+export const SLOTS_PER_DAY = 5;
+const NOTICE_MIN = 15;
+const REPEAT_DAYS = 14;
+const EARLIEST = 10, LATEST = 23;          // Baku hours allowed
+const MIN_GAP_H = 2;
+// Measured 8 Dec 2026 from 1,897 client DMs (Baku hours) — seed until story data accumulates.
+const DM_HOURS = { 11: 131, 12: 115, 17: 123, 21: 140, 22: 157, 23: 134 };
+
+// ---------- time helpers ----------
+const BAKU_OFFSET_H = 4; // Azerbaijan has no daylight saving time
+export const bakuHourNow = (d = new Date()) => (d.getUTCHours() + BAKU_OFFSET_H) % 24 + d.getUTCMinutes() / 60;
+export function slotToUtc(iso, hhmm) {
+  const [h, m] = hhmm.split(":").map(Number);
+  const [y, mo, d] = iso.split("-").map(Number);
+  return new Date(Date.UTC(y, mo - 1, d, h - BAKU_OFFSET_H, m));
+}
+function pacificToBakuShift(date = new Date()) {
+  const p = new Date(date.toLocaleString("en-US", { timeZone: "America/Los_Angeles" }));
+  const b = new Date(date.toLocaleString("en-US", { timeZone: "Asia/Baku" }));
+  return Math.round((b - p) / 3600000);
+}
+function seeded(seedStr) { // small deterministic PRNG per day
+  let h = 2166136261;
+  for (const c of seedStr) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  return () => ((h = Math.imul(h ^ (h >>> 15), 2246822507) ^ Math.imul(h ^ (h >>> 13), 3266489909)) >>> 0) / 4294967296;
+}
+
+// ---------- 1) choose the hours ----------
+export function scoreHours({ online = {}, dm = DM_HOURS, storyReach = {} }) {
+  const norm = (o) => { const m = Math.max(1, ...Object.values(o)); return (h) => (o[h] || 0) / m; };
+  const on = norm(online), dmN = norm(dm);
+  const hasStory = Object.keys(storyReach).length >= 5;
+  const sr = norm(Object.fromEntries(Object.entries(storyReach).map(([h, v]) => [h, v.sum / Math.max(1, v.n)])));
+  const s = {};
+  for (let h = EARLIEST; h <= LATEST; h++) s[h] = hasStory ? 0.4 * on(h) + 0.3 * dmN(h) + 0.3 * sr(h) : 0.6 * on(h) + 0.4 * dmN(h);
+  return s;
+}
+export function pickSlots(scores, n = SLOTS_PER_DAY) {
+  const hours = Object.keys(scores).map(Number).sort((a, b) => scores[b] - scores[a]);
+  let gap = MIN_GAP_H, chosen = [];
+  while (gap >= 1 && chosen.length < n) {
+    chosen = [];
+    for (const h of hours) if (chosen.every((c) => Math.abs(c - h) >= gap)) chosen.push(h);
+    chosen = chosen.slice(0, n);
+    if (chosen.length < n) gap -= 1; else break;
+  }
+  return chosen.sort((a, b) => a - b).map((h) => `${String(h).padStart(2, "0")}:${h === LATEST ? "15" : "00"}`);
+}
+
+// ---------- 2) choose the posts: self-learning, aimed at bookings ----------
+// Stories per day (Sun..Sat): more on the busiest DM days (Fri, Sat, Mon), 3–5 always.
+const BASE_COUNT = { 0: 4, 1: 5, 2: 3, 3: 3, 4: 4, 5: 5, 6: 5 };
+export function storiesCount(iso, adj = 0) {
+  const [y, m, d] = iso.split("-").map(Number);
+  return Math.max(3, Math.min(5, BASE_COUNT[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] + adj));
+}
+export function scorePost(m) {
+  const i = m.ins || {};
+  return (i.reach || 0) + 3 * (i.saved || 0) + 3 * (i.shares || 0) + (i.total_interactions || 0);
+}
+// Score each post: how strong it is organically, how it did as a story, how much money its dress makes,
+// plus a small "try me" bonus for posts rarely shown, so the system keeps discovering what works.
+export function rankCandidates(cands, { learn = {}, tags = {}, dressValue = {}, demand = {} } = {}) {
+  const media = learn.media || {};
+  const org = cands.map(scorePost), orgMax = Math.max(1, ...org);
+  const perf = cands.map((c) => { const L = media[c.id]; return L && L.n ? (L.reach + 5 * L.int) / L.n : null; });
+  const perfMax = Math.max(1, ...perf.filter((x) => x != null));
+  const shows = Object.values(media).reduce((s, x) => s + x.n, 0);
+  return cands.map((c, i) => {
+    const dress = tags[c.id] && tags[c.id] !== "none" ? tags[c.id] : null;
+    const o = org[i] / orgMax;
+    const p = perf[i] != null ? perf[i] / perfMax : o;            // not yet shown as a story: assume its organic strength
+    const v = dress ? (dressValue[dress] != null ? dressValue[dress] : 0.5) : 0.4;
+    const q = Math.max(demand[c.id] || 0, dress ? demand[dress] || 0 : 0); // what clients ask for in DMs
+    const n = (media[c.id] || {}).n || 0;
+    const explore = 0.15 * Math.sqrt(Math.log(shows + 2) / (n + 1));
+    return { ...c, dress, score: 0.25 * o + 0.3 * p + 0.25 * v + 0.2 * q + explore };
+  }).sort((a, b) => b.score - a.score);
+}
+// Rules: same post not within 14 days; same dress max once a day and 3 times a week; no format over 60% of the day.
+export function pickPosts(ranked, { history = [], bad = [], today, n = 5 }) {
+  const recent = new Set(history.filter((h) => h.date >= addDays(today, -REPEAT_DAYS)).map((h) => h.mediaId));
+  const week = {}; history.filter((h) => h.date >= addDays(today, -6) && h.dressId).forEach((h) => { week[h.dressId] = (week[h.dressId] || 0) + 1; });
+  const badSet = new Set(bad), out = [], dressToday = new Set(), maxKind = Math.ceil(n * 0.6);
+  for (const relax of [false, true]) {               // relax = allow an older repeat if the account runs short
+    for (const c of ranked) {
+      if (out.length >= n) break;
+      if (out.includes(c) || badSet.has(c.id) || (!relax && recent.has(c.id))) continue;
+      if (c.dress && (dressToday.has(c.dress) || (week[c.dress] || 0) >= 3)) continue;
+      if (out.filter((x) => x.kind === c.kind).length >= maxKind) continue;
+      out.push(c); if (c.dress) dressToday.add(c.dress);
+    }
+  }
+  for (const c of ranked) { if (out.length >= n) break; if (!out.includes(c) && !badSet.has(c.id)) out.push(c); }
+  const v = out.filter((c) => c.kind === "VIDEO"), p = out.filter((c) => c.kind !== "VIDEO"), mixed = [];
+  while (v.length || p.length) { if (p.length) mixed.push(p.shift()); if (v.length) mixed.push(v.shift()); }
+  return { chosen: mixed.slice(0, n), backups: ranked.filter((c) => !out.includes(c) && !badSet.has(c.id)).slice(0, 6) };
+}
+// DM demand per post and per dress (30 days), scaled 0..1.
+export function demandMap(stats, tags = {}) {
+  const raw = {};
+  for (const [post, n] of Object.entries((stats && stats.asked) || {})) {
+    raw[post] = (raw[post] || 0) + n;
+    const d = tags[post]; if (d && d !== "none") raw[d] = (raw[d] || 0) + n;
+  }
+  const mx = Math.max(1, ...Object.values(raw)), out = {};
+  for (const [k, v] of Object.entries(raw)) out[k] = v / mx;
+  return out;
+}
+// Money per dress from the app (last 180 days): revenue + 40 ₼ per rental, scaled 0..1.
+export function dressValues(records, today) {
+  if (!records) return {};
+  const from = addDays(today, -180), agg = {};
+  (records.bookings || []).filter((b) => b.status !== "cancelled" && b.dateOut >= from)
+    .forEach((b) => { agg[b.dressId] = (agg[b.dressId] || 0) + (parseFloat(b.price) || 0) + 40; });
+  const mx = Math.max(1, ...Object.values(agg)), out = {};
+  for (const d of records.dresses || []) out[d.id] = (agg[d.id] || 0) / mx;
+  return out;
+}
+
+// ---------- data from Instagram ----------
+export async function loadCandidates(today) {
+  const fields = "id,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp,caption,children{media_type,media_url},insights.metric(reach,saved,shares,total_interactions)";
+  const j = await graph(`${IG_USER_ID}/media`, { fields, limit: 100 });
+  const day = Number(today.slice(8, 10));
+  return (j.data || []).flatMap((m) => {
+    const ins = Object.fromEntries(((m.insights && m.insights.data) || []).map((x) => [x.name, (x.values && x.values[0] && x.values[0].value) || 0]));
+    const base = { id: m.id, permalink: m.permalink, ts: m.timestamp, caption: m.caption || "", ins };
+    if (m.media_type === "VIDEO") return [{ ...base, kind: "VIDEO", url: m.media_url, thumb: m.thumbnail_url }];
+    if (m.media_type === "IMAGE") return [{ ...base, kind: "IMAGE", url: m.media_url, thumb: m.media_url }];
+    const kids = ((m.children && m.children.data) || []).filter((k) => k.media_type === "IMAGE");
+    if (!kids.length) return [];
+    const k = kids[day % kids.length]; // rotate carousel photos day by day
+    return [{ ...base, kind: "IMAGE", url: k.media_url, thumb: k.media_url }];
+  });
+}
+export async function onlineFollowers() {
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const j = await graph(`${IG_USER_ID}/insights`, { metric: "online_followers", period: "lifetime", since: now - 3 * 86400, until: now });
+    const shift = pacificToBakuShift(), out = {};
+    for (const v of (j.data && j.data[0] && j.data[0].values) || [])
+      for (const [h, n] of Object.entries(v.value || {})) { const b = (Number(h) + shift + 24) % 24; out[b] = (out[b] || 0) + n; }
+    return out;
+  } catch { return {}; }
+}
+// ---------- plan, tick, reject ----------
+export async function makePlan(context, { force = false } = {}) {
+  const st = botStore(context), today = bakuToday(), key = `stories/plan/${today}`;
+  const existing = await st.get(key, { type: "json" });
+  if (existing && !force) return existing;
+  const get = async (k, d) => (await st.get(k, { type: "json" })) || d;
+  const [settings, history, bad, storyReach, learn, tags] = await Promise.all([
+    get("stories/settings", {}), get("stories/history", []), get("stories/bad", []),
+    get("stories/hour-reach", {}), get("stories/learn", {}), get("tags", {})]);
+  const [online, latest] = await Promise.all([onlineFollowers(), loadLatest(context).catch(() => null)]);
+  const n = storiesCount(today, settings.countAdj || 0);
+  const times = pickSlots(scoreHours({ online, storyReach }), n);
+  const ranked = rankCandidates(await loadCandidates(today), { learn, tags, dressValue: dressValues(latest && latest.records, today), demand: demandMap(await get("dm/stats", {}), tags) });
+  const { chosen, backups } = pickPosts(ranked, { history, bad, today, n });
+  const plan = {
+    date: today, createdAt: new Date().toISOString(), paused: !!settings.paused,
+    slots: times.map((time, i) => ({ time, media: slim(chosen[i]) || null, state: chosen[i] ? "planned" : "empty" })),
+    backups: backups.map(slim),
+  };
+  await st.setJSON(key, plan);
+  return plan;
+}
+
+function slim(m) { return m && { id: m.id, kind: m.kind, url: m.url, thumb: m.thumb, permalink: m.permalink, dress: m.dress || null }; }
+
+async function createContainer(m) {
+  const p = { media_type: "STORIES" };
+  if (m.kind === "VIDEO") p.video_url = m.url; else p.image_url = m.url;
+  const j = await graph(`${IG_USER_ID}/media`, p, "POST");
+  return j.id;
+}
+async function preview(chat, slot, date, i) {
+  const caption = `📲 Сторис в ${slot.time}${slot.media.kind === "VIDEO" ? " (видео)" : ""}\nЕсли не нужно — нажмите ❌. Без ответа опубликую автоматически.`;
+  const reply_markup = { inline_keyboard: [[{ text: "❌ Отклонить", callback_data: `rej:${date}:${i}` }]] };
+  try {
+    const r = await tg("sendPhoto", { chat_id: chat, photo: slot.media.thumb || slot.media.url, caption, reply_markup });
+    return r.message_id;
+  } catch {
+    const r = await send(chat, caption + `\n${slot.media.permalink || ""}`, { reply_markup });
+    return r.message_id;
+  }
+}
+async function setCaption(chat, msgId, text) {
+  try { await tg("editMessageCaption", { chat_id: chat, message_id: msgId, caption: text }); }
+  catch { try { await tg("editMessageText", { chat_id: chat, message_id: msgId, text }); } catch {} }
+}
+
+export async function tick(context, now = new Date()) {
+  const st = botStore(context), today = bakuToday(now), key = `stories/plan/${today}`;
+  const people = await getPeople(st);
+  const settings = (await st.get("stories/settings", { type: "json" })) || {};
+  if (!people.length || settings.paused) return "paused or no owner";
+  let plan = await st.get(key, { type: "json" });
+  if (!plan) plan = await makePlan(context);
+  let changed = false;
+  for (let i = 0; i < plan.slots.length; i++) {
+    const s = plan.slots[i]; if (!s.media) continue;
+    const at = slotToUtc(plan.date, s.time), mins = (at - now) / 60000;
+    if (s.state === "planned" && mins <= NOTICE_MIN && mins > -30) {
+      // prepare the story; if Meta refuses this media, fall back to the next backup
+      for (let tries = 0; tries < 4 && s.state === "planned"; tries++) {
+        try { s.container = await createContainer(s.media); s.state = "notified"; }
+        catch (e) {
+          const bad = (await st.get("stories/bad", { type: "json" })) || [];
+          bad.push(s.media.id); await st.setJSON("stories/bad", [...new Set(bad)]);
+          const next = (plan.backups || []).shift();
+          if (!next) { s.state = "failed"; s.error = String(e.message).slice(0, 200); }
+          else s.media = slim(next);
+        }
+      }
+      if (s.state === "notified") { s.msgs = []; for (const p of people) { try { s.msgs.push({ chat: p.chat_id, id: await preview(p.chat_id, s, plan.date, i) }); } catch {} } }
+      changed = true;
+    } else if (s.state === "notified" && mins <= 0) {
+      try {
+        const c = await graph(s.container, { fields: "status_code" });
+        if (c.status_code === "FINISHED") {
+          const pub = await graph(`${IG_USER_ID}/media_publish`, { creation_id: s.container }, "POST");
+          s.state = "published"; s.storyId = pub.id; s.publishedAt = new Date().toISOString();
+          const history = (await st.get("stories/history", { type: "json" })) || [];
+          history.push({ mediaId: s.media.id, dressId: s.media.dress || null, date: plan.date, time: s.time, storyId: pub.id });
+          await st.setJSON("stories/history", history.slice(-300));
+          for (const m of s.msgs || []) await setCaption(m.chat, m.id, `✅ Опубликовано в ${s.time}`);
+        } else if (c.status_code === "ERROR" || mins < -45) {
+          s.state = "failed"; s.error = c.status_code;
+          const bad = (await st.get("stories/bad", { type: "json" })) || [];
+          bad.push(s.media.id); await st.setJSON("stories/bad", [...new Set(bad)]);
+          for (const m of s.msgs || []) await setCaption(m.chat, m.id, `⚠️ Сторис в ${s.time} не опубликована (Instagram не принял файл).`);
+        }
+      } catch (e) { s.error = String(e.message).slice(0, 200); }
+      changed = true;
+    }
+  }
+  if (changed) await st.setJSON(key, plan);
+  return plan.slots.map((s) => `${s.time}:${s.state}`).join(" ");
+}
+
+export async function reject(context, date, i) {
+  const st = botStore(context), key = `stories/plan/${date}`;
+  const plan = await st.get(key, { type: "json" });
+  const s = plan && plan.slots[i];
+  if (!s) return "Не найдено";
+  if (s.state === "published") return "Уже опубликовано";
+  if (s.state === "rejected") return "Уже отклонено";
+  s.state = "rejected"; await st.setJSON(key, plan);
+  return "Отклонено";
+}
+
+// Learn from yesterday's stories (readable for 24 h): per post, per dress, per hour,
+// and once a week adjust how many stories a day work best (always 3–5).
+export async function learnFromStories(context) {
+  const st = botStore(context), today = bakuToday(), y = addDays(today, -1);
+  const plan = await st.get(`stories/plan/${y}`, { type: "json" });
+  if (plan && !plan.learned) {
+    const hr = (await st.get("stories/hour-reach", { type: "json" })) || {};
+    const learn = (await st.get("stories/learn", { type: "json" })) || { media: {}, dress: {} };
+    const days = (await st.get("stories/days", { type: "json" })) || [];
+    const reaches = [];
+    for (const s of plan.slots.filter((x) => x.state === "published" && x.storyId)) {
+      try {
+        const j = await graph(`${s.storyId}/insights`, { metric: "reach,replies,shares,total_interactions" });
+        const v = Object.fromEntries((j.data || []).map((x) => [x.name, (x.values && x.values[0] && x.values[0].value) || 0]));
+        const reach = v.reach || 0, inter = (v.replies || 0) + (v.shares || 0) + (v.total_interactions || 0);
+        s.result = { reach, inter }; reaches.push(reach);
+        const h = Number(s.time.slice(0, 2));
+        hr[h] = { sum: (hr[h] ? hr[h].sum : 0) + reach, n: (hr[h] ? hr[h].n : 0) + 1 };
+        const add = (bucket, id) => { const L = bucket[id] || { n: 0, reach: 0, int: 0 }; L.n++; L.reach += reach; L.int += inter; bucket[id] = L; };
+        add(learn.media, s.media.id); if (s.media.dress) add(learn.dress, s.media.dress);
+      } catch {}
+    }
+    if (reaches.length) days.push({ date: y, reaches });
+    plan.learned = true;
+    await Promise.all([st.setJSON(`stories/plan/${y}`, plan), st.setJSON("stories/hour-reach", hr),
+      st.setJSON("stories/learn", learn), st.setJSON("stories/days", days.slice(-60))]);
+  }
+  // weekly (Mondays): does the last story of the day still reach people? then keep or add; if not, post fewer
+  const [yy, mm, dd] = today.split("-").map(Number);
+  if (new Date(Date.UTC(yy, mm - 1, dd)).getUTCDay() === 1) {
+    const days = ((await st.get("stories/days", { type: "json" })) || []).filter((d) => d.date >= addDays(today, -7) && d.reaches.length >= 3);
+    if (days.length >= 3) {
+      const ratio = days.reduce((s, d) => s + d.reaches[d.reaches.length - 1] / Math.max(1, d.reaches[0]), 0) / days.length;
+      const settings = (await st.get("stories/settings", { type: "json" })) || {};
+      let adj = settings.countAdj || 0;
+      if (ratio < 0.5) adj = Math.max(-2, adj - 1); else if (ratio > 0.8) adj = Math.min(2, adj + 1);
+      await st.setJSON("stories/settings", { ...settings, countAdj: adj, lastRatio: Number(ratio.toFixed(2)) });
+    }
+  }
+}
+
+// Short summary of yesterday's stories for the morning report.
+export async function yesterdayStories(context) {
+  const st = botStore(context), y = addDays(bakuToday(), -1);
+  const plan = await st.get(`stories/plan/${y}`, { type: "json" });
+  if (!plan) return null;
+  const pub = plan.slots.filter((s) => s.state === "published");
+  const res = pub.filter((s) => s.result);
+  const total = res.reduce((s, x) => s + x.result.reach, 0);
+  const best = res.sort((a, b) => b.result.reach - a.result.reach)[0];
+  return { count: pub.length, reach: total, best: best ? `${best.time} (${best.result.reach})` : null };
+}
+
+export function planText(plan) {
+  const icon = { planned: "🕒", notified: "📲", published: "✅", rejected: "❌", failed: "⚠️", empty: "—" };
+  const L = [`<b>Сторис на ${plan.date}</b>${plan.paused ? " (пауза)" : ""}`, ""];
+  plan.slots.forEach((s) => L.push(`${icon[s.state] || "•"} ${s.time} — ${s.media ? (s.media.kind === "VIDEO" ? "видео" : "фото") : "нет поста"}${s.media && s.media.permalink ? ` <a href="${s.media.permalink}">пост</a>` : ""}`));
+  return L.join("\n");
+}

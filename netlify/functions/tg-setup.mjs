@@ -3,7 +3,8 @@
 // 2) registers the webhook with a secret, sets the command menu
 // 3) sends a test message.  ?reset=1 forgets the owner (to switch Telegram accounts).
 import { json, checkKey } from "../lib/common.mjs";
-import { botStore, webhookSecret, tg, send, HELP } from "../lib/telegram.mjs";
+import { botStore, webhookSecret, tg, send } from "../lib/telegram.mjs";
+import { MENUS } from "../lib/menu.mjs";
 
 export default async (req, context) => {
   const denied = checkKey(req, "write");
@@ -29,15 +30,9 @@ export default async (req, context) => {
     }
     const hook = `${url.origin}/api/tg/webhook`;
     await tg("setWebhook", { url: hook, secret_token: webhookSecret(), allowed_updates: ["message", "edited_message", "callback_query"], drop_pending_updates: true });
-    await tg("setMyCommands", { commands: [
-      { command: "today", description: "Что сегодня" },
-      { command: "free", description: "Свободные платья (дата по желанию)" },
-      { command: "week", description: "Итоги недели" },
-      { command: "ads", description: "Реклама" },
-      { command: "help", description: "Помощь" },
-    ] });
+    await tg("setMyCommands", { commands: [{ command: "menu", description: "Главное меню" }] });
     const me = await tg("getMe", {});
-    await send(owner.chat_id, `Здравствуйте${owner.first_name ? ", " + owner.first_name : ""}! Бот подключён и отвечает только вам.\n\n${HELP}`);
+    await send(owner.chat_id, `Здравствуйте${owner.first_name ? ", " + owner.first_name : ""}! Меню обновлено — выберите раздел внизу 👇`, MENUS.main);
     return json({ ok: true, bot: me.username, paired: true, webhook: hook });
   } catch (e) {
     return json({ ok: false, error: String(e.message).replace(/bot\d+:[\w-]+/g, "bot***") }, 500);
