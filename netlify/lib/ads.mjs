@@ -146,6 +146,64 @@ export async function learn(today) {
   return { ...L, weakHours: learnHours(hourly, L.cpc), trend: trendFactor(r3, L.cpc), recent: r3 };
 }
 
+// ---------- audience review (every 3 days) ----------
+// Looks at cost per message by age group and by where the ad is shown (feed / stories / reels).
+// Changes at most ONE thing per review, only on clear evidence; after a change it waits 7 days,
+// because every change makes Meta re-learn. Gender (women) and city (Baku) never change.
+const POS = { feed: "stream", instagram_stories: "story", instagram_reels: "reels" };
+const POS_RU = { stream: "лента", story: "сторис", reels: "рилс" };
+const AGE_BUCKETS = { "18-24": [18, 24], "25-34": [25, 34], "35-44": [35, 44], "45-54": [45, 54] };
+const AGE_MIN = [18, 25], AGE_MAX = [33, 50], RETRY_DAYS = 30;
+const strong = (r, avg) => r.spend >= 8 * avg;                       // enough money behind a group to judge it
+export function audienceDecision(t, ages, places, avg, S = {}, today = "") {
+  if (!avg) return null;
+  const eff = (r) => shrunk(r.spend, r.conv, avg) * avg;              // 1.0 = average; 0.65 = messages ~50% dearer
+  const [lo, hi] = (t.age_range && t.age_range.length === 2) ? t.age_range : [t.age_min || 18, t.age_max || 65];
+  const pos = (t.instagram_positions || ["stream", "story", "reels"]).slice();
+  // 1) a place that clearly loses → stop showing there (keep at least two places)
+  const bad = places.filter((r) => POS[r.pos] && pos.includes(POS[r.pos]) && strong(r, avg) && eff(r) < 0.65).sort((a, b) => eff(a) - eff(b))[0];
+  if (bad && pos.length > 2) return { kind: "place-off", targeting: { ...t, instagram_positions: pos.filter((x) => x !== POS[bad.pos]) }, place: POS[bad.pos],
+    text: `Реклама больше не показывается в «${POS_RU[POS[bad.pos]]}»: там переписка $${(bad.spend / Math.max(1, bad.conv)).toFixed(2)} при среднем $${avg.toFixed(2)}` };
+  // 2) age edges: a clearly weak edge group → narrow by 3 years; a clearly strong edge group → widen by 3 years
+  const edge = (pred) => ages.find((r) => AGE_BUCKETS[r.age] && pred(AGE_BUCKETS[r.age]) && strong(r, avg));
+  const young = edge(([a, b]) => a <= lo && b >= lo), old = edge(([a, b]) => a <= hi && b >= hi);
+  const setAge = (nlo, nhi, text) => ({ kind: "age", targeting: { ...t, age_range: [nlo, nhi] }, text: `Возраст: ${lo}–${hi} → ${nlo}–${nhi}. ${text}` });
+  const cost = (r) => `$${(r.spend / Math.max(1, r.conv)).toFixed(2)}`;
+  if (young && eff(young) < 0.7 && lo + 3 <= AGE_MIN[1]) return setAge(lo + 3, hi, `${young.age}: переписка ${cost(young)} — дороже среднего $${avg.toFixed(2)}`);
+  if (old && eff(old) < 0.7 && hi - 3 >= AGE_MAX[0]) return setAge(lo, hi - 3, `${old.age}: переписка ${cost(old)} — дороже среднего $${avg.toFixed(2)}`);
+  if (young && eff(young) > 1.25 && lo - 3 >= AGE_MIN[0]) return setAge(lo - 3, hi, `${young.age}: переписка ${cost(young)} — дешевле среднего, расширяю`);
+  if (old && eff(old) > 1.25 && hi + 3 <= AGE_MAX[1]) return setAge(lo, hi + 3, `${old.age}: переписка ${cost(old)} — дешевле среднего, расширяю`);
+  // 3) a place switched off a month ago gets another chance (people and prices change)
+  const off = Object.entries(S.placesOff || {}).find(([, d]) => d <= addDays(today, -RETRY_DAYS));
+  if (off && !pos.includes(off[0])) return { kind: "place-on", targeting: { ...t, instagram_positions: [...pos, off[0]] }, place: off[0],
+    text: `Снова пробую показ в «${POS_RU[off[0]]}» (прошёл месяц после отключения)` };
+  return null;
+}
+export async function audienceReview(st, S, creator, today, { dry = false } = {}) {
+  const wait = S.audChangedOn ? 7 : 3;
+  if (S.audReviewedOn && S.audReviewedOn > addDays(today, -3)) return null;
+  if (S.audChangedOn && S.audChangedOn > addDays(today, -wait)) return null;
+  const since = [addDays(today, -30), S.audChangedOn || ""].sort().pop();      // only results of the current audience
+  const range = JSON.stringify({ since, until: addDays(today, -1) });
+  const q = (breakdowns) => graph(`${S.adsetId}/insights`, { fields: "spend,actions", time_range: range, breakdowns, limit: 50 }).then((j) => j.data || []);
+  const [ageRows, placeRows, ad] = await Promise.all([q("age"), q("publisher_platform,platform_position"), graph(S.adsetId, { fields: "targeting" })]);
+  const ages = ageRows.map((r) => ({ age: r.age, spend: num(r.spend), conv: conv(r) }));
+  const places = placeRows.map((r) => ({ pos: r.platform_position, spend: num(r.spend), conv: conv(r) }));
+  const tot = ages.reduce((a, r) => ({ s: a.s + r.spend, c: a.c + r.conv }), { s: 0, c: 0 });
+  const patch = { audReviewedOn: today };
+  const d = tot.c >= 20 ? audienceDecision(ad.targeting || {}, ages, places, tot.s / tot.c, S, today) : null;
+  if (d && !dry) {
+    await creator.setTargeting(S.adsetId, d.targeting);
+    patch.audChangedOn = today;
+    const off = { ...(S.placesOff || {}) };
+    if (d.kind === "place-off") off[d.place] = today;
+    if (d.kind === "place-on") delete off[d.place];
+    patch.placesOff = off;
+  }
+  if (!dry) await saveSettings(st, patch);
+  return d ? d.text : null;
+}
+
 // ---------- reading performance ----------
 export async function adsPerformance(campaignId, since, until) {
   const j = await graph(`${campaignId}/insights`, {
@@ -233,6 +291,9 @@ export async function manage(context, creator, { dry = false } = {}) {
       changes.push(`Остановлено «${p.name}»: ${p.conv ? "$" + cpc.toFixed(2) + " за переписку" : "нет переписок"} при $${p.spend.toFixed(2)}`);
     }
   }
+
+  // 3b) every 3 days: audience check (age, places) — one careful change at most
+  if (shouldRun) { try { const t = await audienceReview(st, S, creator, today, { dry }); if (t) changes.push("👥 " + t); } catch (e) { changes.push("⚠️ аудитория не проверена: " + String(e.message).slice(0, 80)); } }
 
   // 4) finish tests: a test that beats the median moves into the main set
   for (const t of S.tests || []) {
@@ -372,6 +433,7 @@ export async function report(context) {
     if (lr.trend > 1) L.push("Последние 3 дня переписки дешевле обычного — бюджет немного увеличен");
     if (lr.trend < 1) L.push("Последние 3 дня переписки дороже обычного — бюджет немного снижен");
   }
+  if (S.audReviewedOn) L.push(`👥 Аудитория проверена ${human(S.audReviewedOn)}${S.audChangedOn ? ` · последнее изменение ${human(S.audChangedOn)}` : " · изменений не требовалось"}`);
   if (S.brake === today) L.push("🛑 Сегодня деньги шли без переписок — реклама остановлена до утра.");
   if (S.paused) L.push("", "⏸ Реклама на паузе (вручную).");
   return L.join("\n");
