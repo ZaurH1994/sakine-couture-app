@@ -320,8 +320,10 @@ export async function guard(context, creator, { now = new Date() } = {}) {
 export async function report(context) {
   const st = botStore(context), S = await getSettings(st), today = bakuToday();
   const ins = async (preset) => { const j = await graph(`${AD_ACCOUNT}/insights`, { fields: "spend,reach,frequency,actions", date_preset: preset }); return (j.data && j.data[0]) || {}; };
-  const [t, w, pw, m] = await Promise.all([ins("today"), ins("last_7d"),
-    graph(`${AD_ACCOUNT}/insights`, { fields: "spend,actions", time_range: JSON.stringify({ since: addDays(today, -14), until: addDays(today, -8) }) }).then((j) => (j.data && j.data[0]) || {}),
+  // "7 days" = today and the 6 days before it (Meta's own "last_7d" leaves today out)
+  const range = (since, until) => graph(`${AD_ACCOUNT}/insights`, { fields: "spend,reach,frequency,actions", time_range: JSON.stringify({ since, until }) }).then((j) => (j.data && j.data[0]) || {});
+  const [t, w, pw, m] = await Promise.all([ins("today"), range(addDays(today, -6), today),
+    range(addDays(today, -13), addDays(today, -7)),
     ins("this_month")]);
   const cw = conv(w), cpw = conv(pw), cpc = cw ? num(w.spend) / cw : null, cpcPrev = cpw ? num(pw.spend) / cpw : null;
   const arrow = cpc != null && cpcPrev != null ? (cpc < cpcPrev ? " ▼ лучше" : cpc > cpcPrev ? " ▲ дороже" : "") : "";
@@ -331,7 +333,7 @@ export async function report(context) {
   L.push(`👀 Охват 7 дней: ${num(w.reach)} · частота ${num(w.frequency).toFixed(1)}`);
   if (S.campaignId) {
     try {
-      const perf = await adsPerformance(S.campaignId, addDays(today, -7), addDays(today, -1));
+      const perf = await adsPerformance(S.campaignId, addDays(today, -6), today);
       const best = perf.filter((p) => p.conv).sort((a, b) => a.spend / a.conv - b.spend / b.conv)[0];
       if (best) L.push(`🏆 Лучшее объявление: «${best.name}» — $${(best.spend / best.conv).toFixed(2)} за переписку`);
     } catch {}

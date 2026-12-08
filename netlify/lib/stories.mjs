@@ -5,6 +5,7 @@ import { createHmac } from "node:crypto";
 import { graph, IG_USER_ID } from "./meta.mjs";
 import { botStore, send, tg, bakuToday, addDays, getPeople } from "./telegram.mjs";
 import { loadLatest } from "./telegram.mjs";
+import { collectSnapshots, intradayDecision, storyInsights, storyMessages, addResult, msgRate, reviewText, weekdayOf } from "./story-outcomes.mjs";
 
 export const SLOTS_PER_DAY = 5;
 const NOTICE_MIN = 15;
@@ -34,8 +35,25 @@ function seeded(seedStr) { // small deterministic PRNG per day
 }
 
 // ---------- 1) choose the hours ----------
+// Each weekday has its own hours: the DM pattern of THAT weekday and the reach of stories posted on THAT weekday,
+// both pulled towards the all-days pattern until that weekday has enough data of its own.
+export function weekdayDm(dmAll = {}, dmWd = {}, prior = 40) {
+  const totA = Object.values(dmAll).reduce((a, b) => a + b, 0), totW = Object.values(dmWd).reduce((a, b) => a + b, 0);
+  if (!totA) return dmWd;
+  const out = {};
+  for (let h = 0; h < 24; h++) out[h] = ((dmWd[h] || 0) + prior * (dmAll[h] || 0) / totA) / (totW + prior);
+  return out;
+}
+export function weekdayReach(all = {}, wd = {}, prior = 3) {
+  const out = {};
+  for (const h of new Set([...Object.keys(all), ...Object.keys(wd)])) {
+    const a = all[h] || { sum: 0, n: 0 }, w = wd[h] || { sum: 0, n: 0 }, avgA = a.n ? a.sum / a.n : 0;
+    out[h] = { sum: w.sum + prior * avgA, n: w.n + prior };
+  }
+  return out;
+}
 export function scoreHours({ online = {}, dm = DM_HOURS, storyReach = {} }) {
-  const norm = (o) => { const m = Math.max(1, ...Object.values(o)); return (h) => (o[h] || 0) / m; };
+  const norm = (o) => { const m = Math.max(1e-9, ...Object.values(o)); return (h) => (o[h] || 0) / m; };
   const on = norm(online), dmN = norm(dm);
   const hasStory = Object.keys(storyReach).length >= 5;
   const sr = norm(Object.fromEntries(Object.entries(storyReach).map(([h, v]) => [h, v.sum / Math.max(1, v.n)])));
@@ -68,21 +86,29 @@ export function scorePost(m) {
 }
 // Score each post: how strong it is organically, how it did as a story, how much money its dress makes,
 // plus a small "try me" bonus for posts rarely shown, so the system keeps discovering what works.
-export function rankCandidates(cands, { learn = {}, tags = {}, dressValue = {}, demand = {} } = {}) {
+export function rankCandidates(cands, { learn = {}, tags = {}, dressValue = {}, demand = {}, msgLearn = null, hot = {} } = {}) {
   const media = learn.media || {};
+  const byMsg = msgLearn && msgLearn.all && msgLearn.all.n >= 10;     // enough stories measured by messages
   const org = cands.map(scorePost), orgMax = Math.max(1, ...org);
   const perf = cands.map((c) => { const L = media[c.id]; return L && L.n ? (L.reach + 5 * L.int) / L.n : null; });
   const perfMax = Math.max(1, ...perf.filter((x) => x != null));
   const shows = Object.values(media).reduce((s, x) => s + x.n, 0);
+  const dressOf = (c) => (tags[c.id] && tags[c.id] !== "none" ? tags[c.id] : null);
   return cands.map((c, i) => {
     const dress = tags[c.id] && tags[c.id] !== "none" ? tags[c.id] : null;
     const o = org[i] / orgMax;
-    const p = perf[i] != null ? perf[i] / perfMax : o;            // not yet shown as a story: assume its organic strength
+    let p = perf[i] != null ? perf[i] / perfMax : o;            // not yet shown as a story: assume its organic strength
+    if (byMsg) {                                                     // the goal is messages: rank by messages per story
+      const avg = msgLearn.all.msgs / msgLearn.all.n || 1e-9;
+      const mr = Math.max(msgRate(msgLearn, "media", c.id), dressOf(c) ? msgRate(msgLearn, "dress", dressOf(c)) : 0);
+      p = Math.min(1, 0.5 * mr / avg);                               // 1.0 = twice the average story
+    }
     const v = dress ? (dressValue[dress] != null ? dressValue[dress] : 0.5) : 0.4;
     const q = Math.max(demand[c.id] || 0, dress ? demand[dress] || 0 : 0); // what clients ask for in DMs
     const n = (media[c.id] || {}).n || 0;
     const explore = 0.15 * Math.sqrt(Math.log(shows + 2) / (n + 1));
-    return { ...c, dress, score: 0.25 * o + 0.3 * p + 0.25 * v + 0.2 * q + explore };
+    const isHot = (dress && hot[dress]) || hot[c.id] ? 0.15 : 0;     // 2+ replies in a story's first hour yesterday
+    return { ...c, dress, score: (byMsg ? 0.15 * o + 0.45 * p + 0.2 * v + 0.2 * q : 0.25 * o + 0.3 * p + 0.25 * v + 0.2 * q) + explore + isHot };
   }).sort((a, b) => b.score - a.score);
 }
 // Rules: same post not within 14 days; same dress max once a day and 3 times a week; no format over 60% of the day.
@@ -128,7 +154,7 @@ export function dressValues(records, today) {
 
 // ---------- data from Instagram ----------
 export async function loadCandidates(today) {
-  const fields = "id,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp,caption,children{media_type,media_url},insights.metric(reach,saved,shares,total_interactions)";
+  const fields = "id,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp,caption,children{id,media_type,media_url},insights.metric(reach,saved,shares,total_interactions)";
   const j = await graph(`${IG_USER_ID}/media`, { fields, limit: 100 });
   const day = Number(today.slice(8, 10));
   return (j.data || []).flatMap((m) => {
@@ -139,7 +165,7 @@ export async function loadCandidates(today) {
     const kids = ((m.children && m.children.data) || []).filter((k) => k.media_type === "IMAGE");
     if (!kids.length) return [];
     const k = kids[day % kids.length]; // rotate carousel photos day by day
-    return [{ ...base, kind: "IMAGE", url: k.media_url, thumb: k.media_url }];
+    return [{ ...base, kind: "IMAGE", url: k.media_url, thumb: k.media_url, child: k.id }];
   });
 }
 export async function onlineFollowers() {
@@ -158,13 +184,26 @@ export async function makePlan(context, { force = false } = {}) {
   const existing = await st.get(key, { type: "json" });
   if (existing && !force) return existing;
   const get = async (k, d) => (await st.get(k, { type: "json" })) || d;
-  const [settings, history, bad, storyReach, learn, tags] = await Promise.all([
+  const [settings, history, bad, storyReach, learn, tags, reachWd, dmStats] = await Promise.all([
     get("stories/settings", {}), get("stories/history", []), get("stories/bad", []),
-    get("stories/hour-reach", {}), get("stories/learn", {}), get("tags", {})]);
+    get("stories/hour-reach", {}), get("stories/learn", {}), get("tags", {}), get("stories/hour-reach-wd", {}), get("dm/stats", {})]);
+  const [msgLearn, hotAll] = await Promise.all([get("stories/msg-learn", {}), get("stories/hot", {})]);
+  const hot = Object.fromEntries(Object.entries(hotAll).filter(([, d]) => d >= addDays(today, -1)));
+  const wdNow = new Date(Date.UTC(...today.split("-").map((x, i) => (i === 1 ? x - 1 : +x)))).getUTCDay();
+  const dmAll = dmStats.wdh ? Object.values(dmStats.wdh).reduce((acc, o) => { for (const [h, c] of Object.entries(o)) acc[h] = (acc[h] || 0) + c; return acc; }, {}) : null;
+  const dm = dmAll ? weekdayDm(dmAll, dmStats.wdh[wdNow] || {}) : DM_HOURS;
+  let reach = weekdayReach(storyReach, reachWd[wdNow] || {});
+  if (msgLearn.all && msgLearn.all.n >= 20) {                     // enough data: hours scored by MESSAGES per story on this weekday
+    const byH = {};
+    for (const [k, x] of Object.entries(msgLearn.wdh || {})) { const [w, h] = k.split(":"); if (+w === wdNow) byH[+h] = { sum: x.msgs * 100, n: x.n }; }
+    const allH = {};
+    for (const [k, x] of Object.entries(msgLearn.wdh || {})) { const h = +k.split(":")[1]; allH[h] = { sum: (allH[h] ? allH[h].sum : 0) + x.msgs * 100, n: (allH[h] ? allH[h].n : 0) + x.n }; }
+    reach = weekdayReach(allH, byH);
+  }
   const [online, latest] = await Promise.all([onlineFollowers(), loadLatest(context).catch(() => null)]);
   const n = storiesCount(today, settings.countAdj || 0);
-  const times = pickSlots(scoreHours({ online, storyReach }), n);
-  const ranked = rankCandidates(await loadCandidates(today), { learn, tags, dressValue: dressValues(latest && latest.records, today), demand: demandMap(await get("dm/stats", {}), tags) });
+  const times = pickSlots(scoreHours({ online, dm, storyReach: reach }), n);
+  const ranked = rankCandidates(await loadCandidates(today), { learn, tags, dressValue: dressValues(latest && latest.records, today), demand: demandMap(dmStats, tags), msgLearn, hot });
   const { chosen, backups } = pickPosts(ranked, { history, bad, today, n });
   const plan = {
     date: today, createdAt: new Date().toISOString(), paused: !!settings.paused,
@@ -175,7 +214,7 @@ export async function makePlan(context, { force = false } = {}) {
   return plan;
 }
 
-function slim(m) { return m && { id: m.id, kind: m.kind, url: m.url, thumb: m.thumb, permalink: m.permalink, dress: m.dress || null }; }
+function slim(m) { return m && { id: m.id, kind: m.kind, url: m.url, thumb: m.thumb, permalink: m.permalink, dress: m.dress || null, child: m.child || null }; }
 
 // Reels go to Instagram through our own address (/sv/…): Instagram refuses to re-download its own reel files
 // for a story (error 2207076), but accepts the same video from a normal web address.
@@ -186,7 +225,13 @@ export function storyVideoUrl(id) {
 }
 async function createContainer(m) {
   const p = { media_type: "STORIES" };
-  if (m.kind === "VIDEO") p.video_url = storyVideoUrl(m.id); else p.image_url = m.url;
+  if (m.kind === "VIDEO") p.video_url = storyVideoUrl(m.id);
+  else {
+    // a fresh link at posting time (links saved in the morning plan can expire by the evening)
+    let url = m.url;
+    try { const f = await graph(m.child || m.id, { fields: "media_url" }); if (f.media_url) url = f.media_url; } catch {}
+    p.image_url = url;
+  }
   const j = await graph(`${IG_USER_ID}/media`, p, "POST");
   return j.id;
 }
@@ -260,6 +305,29 @@ export async function tick(context, now = new Date()) {
       changed = true;
     }
   }
+  // results: Instagram numbers at +1 h / +3 h / +22 h (today's and yesterday's stories)
+  if (await collectSnapshots(st, plan, now)) changed = true;
+  const yKey = `stories/plan/${addDays(today, -1)}`, yPlan = await st.get(yKey, { type: "json" });
+  if (yPlan && await collectSnapshots(st, yPlan, now)) await st.setJSON(yKey, yPlan);
+  // react during the day: a clearly weak story → later stories switch to the stronger format; 2+ replies → "hot" dress
+  const ML = (await st.get("stories/msg-learn", { type: "json" })) || {};
+  for (let i = 0; i < plan.slots.length; i++) {
+    const s = plan.slots[i];
+    if (!s.m1 || s.reacted) continue;
+    s.reacted = true; changed = true;
+    const d = intradayDecision(plan, i, ML, plan.backups || []);
+    if (!d) continue;
+    plan.changes = plan.changes || [];
+    if (d.hot) {
+      const hot = (await st.get("stories/hot", { type: "json" })) || {};
+      hot[d.hot] = today; await st.setJSON("stories/hot", hot);
+      plan.changes.push(`🔥 Сторис ${s.time}: ${s.m1.replies} ответа за первый час — это платье получит приоритет завтра`);
+    }
+    for (const w of d.swaps) {
+      plan.slots[w.slot].media = w.to;
+      plan.changes.push(`🔁 Сторис ${s.time} слабая (мало просмотров, много уходов) — в ${plan.slots[w.slot].time} вместо ${w.from.kind === "VIDEO" ? "видео" : "фото"} будет ${w.to.kind === "VIDEO" ? "видео" : "фото"}: этот формат приносит больше переписок`);
+    }
+  }
   if (changed) await st.setJSON(key, plan);
   return plan.slots.map((s) => `${s.time}:${s.state}`).join(" ");
 }
@@ -282,6 +350,7 @@ export async function learnFromStories(context) {
   const plan = await st.get(`stories/plan/${y}`, { type: "json" });
   if (plan && !plan.learned) {
     const hr = (await st.get("stories/hour-reach", { type: "json" })) || {};
+    const hrWd = (await st.get("stories/hour-reach-wd", { type: "json" })) || {};
     const learn = (await st.get("stories/learn", { type: "json" })) || { media: {}, dress: {} };
     const days = (await st.get("stories/days", { type: "json" })) || [];
     const reaches = [];
@@ -293,13 +362,30 @@ export async function learnFromStories(context) {
         s.result = { reach, inter }; reaches.push(reach);
         const h = Number(s.time.slice(0, 2));
         hr[h] = { sum: (hr[h] ? hr[h].sum : 0) + reach, n: (hr[h] ? hr[h].n : 0) + 1 };
+        const w = new Date(Date.UTC(...y.split("-").map((x, i) => (i === 1 ? x - 1 : +x)))).getUTCDay();
+        const W = (hrWd[w] = hrWd[w] || {}); W[h] = { sum: (W[h] ? W[h].sum : 0) + reach, n: (W[h] ? W[h].n : 0) + 1 };
         const add = (bucket, id) => { const L = bucket[id] || { n: 0, reach: 0, int: 0 }; L.n++; L.reach += reach; L.int += inter; bucket[id] = L; };
         add(learn.media, s.media.id); if (s.media.dress) add(learn.dress, s.media.dress);
       } catch {}
     }
-    if (reaches.length) days.push({ date: y, reaches });
+    // messages each story brought (replies + new conversations in 3 h above normal) → learning by messages
+    try {
+      const dms = (await st.get("dm/stats", { type: "json" })) || {};
+      const ML = (await st.get("stories/msg-learn", { type: "json" })) || {};
+      const pubs = plan.slots.filter((x) => x.state === "published" && x.storyId);
+      const results = [];
+      for (const s of pubs) {
+        if (!s.final) { try { s.final = { ...(await storyInsights(s.storyId)), at: new Date().toISOString() }; } catch {} }
+        const r = storyMessages(s, dms.starts || [], dms.storyReplies || {});
+        s.outcome = r; results.push(r);
+        addResult(ML, s, r, weekdayOf(y));
+      }
+      if (results.length) days.push({ date: y, reaches, msgs: results.map((r) => r.msgs) });
+      await st.setJSON("stories/msg-learn", ML);
+      await st.setJSON("stories/review", { date: y, text: reviewText(plan, results, ML, plan.changes || []) });
+    } catch (e) { if (reaches.length) days.push({ date: y, reaches }); }
     plan.learned = true;
-    await Promise.all([st.setJSON(`stories/plan/${y}`, plan), st.setJSON("stories/hour-reach", hr),
+    await Promise.all([st.setJSON(`stories/plan/${y}`, plan), st.setJSON("stories/hour-reach", hr), st.setJSON("stories/hour-reach-wd", hrWd),
       st.setJSON("stories/learn", learn), st.setJSON("stories/days", days.slice(-60))]);
   }
   // weekly (Mondays): does the last story of the day still reach people? then keep or add; if not, post fewer
@@ -307,7 +393,12 @@ export async function learnFromStories(context) {
   if (new Date(Date.UTC(yy, mm - 1, dd)).getUTCDay() === 1) {
     const days = ((await st.get("stories/days", { type: "json" })) || []).filter((d) => d.date >= addDays(today, -7) && d.reaches.length >= 3);
     if (days.length >= 3) {
-      const ratio = days.reduce((s, d) => s + d.reaches[d.reaches.length - 1] / Math.max(1, d.reaches[0]), 0) / days.length;
+      const withMsgs = days.filter((d) => d.msgs && d.msgs.length >= 3);
+      const avgAll = withMsgs.length ? withMsgs.reduce((s, d) => s + d.msgs.reduce((a, b) => a + b, 0) / d.msgs.length, 0) / withMsgs.length : 0;
+      // does the LAST story of the day still bring messages (compared with an average story)? else: does it still reach people?
+      const ratio = withMsgs.length >= 3 && avgAll > 0
+        ? withMsgs.reduce((s, d) => s + d.msgs[d.msgs.length - 1], 0) / withMsgs.length / avgAll
+        : days.reduce((s, d) => s + d.reaches[d.reaches.length - 1] / Math.max(1, d.reaches[0]), 0) / days.length;
       const settings = (await st.get("stories/settings", { type: "json" })) || {};
       let adj = settings.countAdj || 0;
       if (ratio < 0.5) adj = Math.max(-2, adj - 1); else if (ratio > 0.8) adj = Math.min(2, adj + 1);

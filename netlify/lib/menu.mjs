@@ -37,7 +37,7 @@ const usd = (x) => "$" + num(x).toFixed(2).replace(/\.00$/, "");
 async function adsList(context) {
   const st = botStore(context), S = await getSettings(st), today = bakuToday();
   if (!S.campaignId) return "🎯 Кампания ещё не создана.";
-  const perf = await adsPerformance(S.campaignId, addDays(today, -7), addDays(today, -1));
+  const perf = await adsPerformance(S.campaignId, addDays(today, -6), today);
   const live = new Set(S.activeAds || []);
   const rows = perf.filter((p) => live.has(p.id)).sort((a, b) => b.conv - a.conv)
     .map((p) => `• ${p.name}: ${p.conv} переп., $${p.spend.toFixed(2)}${p.conv ? ` ($${(p.spend / p.conv).toFixed(2)})` : ""}`);
