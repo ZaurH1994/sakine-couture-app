@@ -7,7 +7,7 @@
 // - seasonal stop/resume (Ramadan, Məhərrəmlik) only on the owner's choice in Telegram.
 import { graph, IG_USER_ID, PAGE_ID } from "./meta.mjs";
 import { botStore, bakuToday, addDays, getPeople, send, tg, human } from "./telegram.mjs";
-import { manageSlots, slotsText } from "./slots.mjs";
+import { manageSlots, slotsText, budgetShares } from "./slots.mjs";
 
 export const AD_ACCOUNT = "act_595503193240347";
 export const MSG = "onsite_conversion.messaging_conversation_started_7d";
@@ -258,12 +258,22 @@ export async function manage(context, creator, { dry = false } = {}) {
   try { changes.push(...(await manageSlots(context, S, creator, { today, shouldRun, avg: L.cpc || 1.5, dry }))); }
   catch (e) { changes.push("⚠️ объявления не проверены: " + String(e.message).slice(0, 100)); }
 
-  // budget: one ad set gets all of it; two ad sets (after verification) get half each
+  // budget: one ad set gets all of it; with two ad sets the money follows results (cheaper messages → bigger share)
   const sets = (S.adsetsInUse && S.adsetsInUse.length ? S.adsetsInUse : [S.adsetId]);
   const split = sets.length > 1 && daily >= SPLIT_MIN;
-  const mainBudget = split ? Math.round((daily / 2) * 100) / 100 : Math.max(MIN_DAILY, daily);
+  let perSet = { [sets[0]]: Math.max(MIN_DAILY, daily) };
+  if (split) {
+    try {
+      const { shares } = await budgetShares(S, today, L.cpc || 1.5);
+      perSet = Object.fromEntries(sets.map((id) => [id, Math.max(1.5, Math.round(daily * (shares[id] ?? 0.5) * 100) / 100)]));
+      const names = (id) => (S.slots || []).filter((x) => (x.adset || S.adsetId) === id).map((x) => `«${x.name}»`).join(", ");
+      const txt = sets.map((id) => `${names(id)} $${perSet[id].toFixed(2)}`).join(" · ");
+      if (txt !== S.lastSplitText) { changes.push(`💰 Бюджет по результатам: ${txt}`); S.lastSplitText = txt; }
+    } catch { perSet = Object.fromEntries(sets.map((id) => [id, Math.round(daily / 2 * 100) / 100])); }
+  }
+  const mainBudget = perSet[sets[0]];
   if (shouldRun && daily > 0 && !dry) {
-    for (const id of split ? sets : [sets[0]]) await creator.setDailyBudget(id, mainBudget);
+    for (const id of split ? sets : [sets[0]]) await creator.setDailyBudget(id, perSet[id]);
     for (const id of [S.adsetId, S.adset2Id].filter(Boolean)) {
       const want = (split ? sets : [sets[0]]).includes(id) ? "ACTIVE" : "PAUSED";
       try { const a = await graph(id, { fields: "status" }); if (a.status !== want) await creator.setStatus(id, want); } catch {}
@@ -277,10 +287,10 @@ export async function manage(context, creator, { dry = false } = {}) {
   if (!dry) {
     await saveSettings(st, { slots: S.slots || [], activeAds: S.activeAds || [], adPosts: S.adPosts || {}, adsetsInUse: S.adsetsInUse, adset2Id: S.adset2Id || null,
       pending: S.pending || null, queue: S.queue || [], tried: S.tried || {}, extendedOn: S.extendedOn || null, remindedFor: S.remindedFor || null,
-      lastRun: today, lastDaily: daily, learn: L, brake: null });
+      lastRun: today, lastDaily: daily, learn: L, brake: null, lastSplitText: S.lastSplitText || null, perSet: split ? perSet : null });
     for (const c of changes) await log(st, c);
   }
-  return { spent, daily, perAdset: mainBudget, adsets: S.adsetsInUse, slots: S.slots, changes, learn: L };
+  return { spent, daily, perAdset: mainBudget, perSet, adsets: S.adsetsInUse, slots: S.slots, changes, learn: L };
 }
 
 // ---------- hourly guard ----------

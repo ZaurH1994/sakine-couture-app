@@ -238,6 +238,11 @@ meta.calls.length = 0;
 const r = await manage(ctx, writer);
 const budgets = meta.calls.filter((c) => c.daily_budget);
 console.log("   manage:", JSON.stringify({ daily: r.daily, perAdset: r.perAdset, adsets: r.adsets, budgets }));
-check("C1: daily manager splits the budget over the 2 ad sets", () => assert.ok(budgets.length === 2 && budgets[0].daily_budget === budgets[1].daily_budget));
+check("C1: daily manager splits the budget over the 2 ad sets by results (sum = day budget, each 25–75%)", () => {
+  assert.equal(budgets.length, 2);
+  const v = budgets.map((b) => Number(b.daily_budget) / 100), tot = v[0] + v[1];
+  assert.ok(Math.abs(tot - r.daily) < 0.05, "sum " + tot);
+  assert.ok(v.every((x) => x / tot >= 0.249 && x / tot <= 0.751));
+});
 
 console.log(`\n${ok} checks passed`);
