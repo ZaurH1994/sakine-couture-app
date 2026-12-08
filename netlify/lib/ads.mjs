@@ -139,7 +139,8 @@ export async function manage(context, creator, { dry = false } = {}) {
 
   // 2) budget for today
   const daily = shouldRun ? plannedDaily(S.monthlyCap, spent, today, blocked) : 0;
-  const testOn = !!S.testAdsetId && (S.tests || []).some((t) => t.status === "testing");
+  // tests run inside the main ad set when there is no separate test ad set
+  const testOn = !!S.testAdsetId && S.testAdsetId !== S.adsetId && (S.tests || []).some((t) => t.status === "testing");
   const mainBudget = Math.max(MIN_DAILY, Math.round(daily * (testOn ? 1 - TEST_SHARE : 1) * 100) / 100);
   if (shouldRun && daily > 0) {
     if (!dry) await creator.setDailyBudget(S.adsetId, mainBudget);

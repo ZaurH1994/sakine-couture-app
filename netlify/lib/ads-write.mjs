@@ -62,24 +62,30 @@ async function eligiblePosts() {
 export async function setupCampaign(context, st) {
   const S = await getSettings(st);
   if (S.campaignId) return { ok: true, already: true, campaignId: S.campaignId };
+  const CAMPAIGN_NAME = "Sakiné · Директ · Баку (авто)";
   const today = bakuToday();
   const ig = await graph(`${AD_ACCOUNT}/connected_instagram_accounts`, { fields: "id,username" });
   if (!(ig.data || []).some((a) => a.id === IG_USER_ID)) throw new Error("Instagram @sakine_couture is not connected to the ad account");
   const spent = await monthSpend();
   const left = Math.max(0, S.monthlyCap - spent);
-  const camp = await graph(`${AD_ACCOUNT}/campaigns`, {
-    name: "Sakiné · Директ · Баку (авто)", objective: "OUTCOME_ENGAGEMENT", special_ad_categories: "[]",
+  // reuse a campaign left from an interrupted setup instead of creating a duplicate
+  const existing = ((await graph(`${AD_ACCOUNT}/campaigns`, { fields: "id,name,status", limit: 100 })).data || [])
+    .find((c) => c.name === CAMPAIGN_NAME && c.status !== "DELETED");
+  const camp = existing || await graph(`${AD_ACCOUNT}/campaigns`, {
+    name: CAMPAIGN_NAME, objective: "OUTCOME_ENGAGEMENT", special_ad_categories: "[]",
     buying_type: "AUCTION", status: "PAUSED", is_adset_budget_sharing_enabled: "false",
     spend_cap: String(Math.max(10000, Math.ceil(left * 100))),
   }, "POST");
+  // reuse an ad set from an interrupted setup too
+  const oldSets = ((await graph(`${camp.id}/adsets`, { fields: "id,name", limit: 50 })).data || []);
   const daily = Math.max(3, plannedDaily(S.monthlyCap, spent, today));
   const mk = (name, usd) => graph(`${AD_ACCOUNT}/adsets`, {
     name, campaign_id: camp.id, status: "ACTIVE", optimization_goal: "CONVERSATIONS", billing_event: "IMPRESSIONS",
     destination_type: "INSTAGRAM_DIRECT", bid_strategy: "LOWEST_COST_WITHOUT_CAP", daily_budget: String(Math.round(usd * 100)),
     promoted_object: J({ page_id: PAGE_ID }), targeting: J(TARGETING),
   }, "POST");
-  const main = await mk("Основная — женщины Баку", daily);
-  const test = await mk("Тесты новых постов", 1);
+  // one ad set: Meta needs > $2/day per ad set, so new posts are tested inside it (Meta shares the budget by results)
+  const main = oldSets.find((a) => a.name === "Основная — женщины Баку") || await mk("Основная — женщины Баку", daily);
   // pick the 4 starting ads: most requested in DMs first, then organic strength
   const tags = (await st.get("tags", { type: "json" })) || {};
   const demand = demandMap((await st.get("dm/stats", { type: "json" })) || {}, tags);
@@ -93,7 +99,7 @@ export async function setupCampaign(context, st) {
     try { const id = await createAd(main.id, { id: p.id, name: `Пост ${p.ts.slice(0, 10)}` }); activeAds.push(id); adPosts[id] = p.id; }
     catch (e) { errors.push(String(e.message).slice(0, 160)); }
   }
-  await saveSettings(st, { campaignId: camp.id, adsetId: main.id, testAdsetId: test.id, activeAds, adPosts, startedAt: today, campaignSpentBase: 0 });
+  await saveSettings(st, { campaignId: camp.id, adsetId: main.id, testAdsetId: main.id, activeAds, adPosts, startedAt: today, campaignSpentBase: 0 });
   await log(st, `Создана новая кампания: ${activeAds.length} объявления, бюджет на сегодня $${daily.toFixed(2)} (кампания пока на паузе)`);
   return { ok: true, campaignId: camp.id, ads: activeAds.length, daily, errors };
 }
