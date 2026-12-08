@@ -33,6 +33,8 @@ export const writer = {
   async setDailyBudget(adsetId, usd) { await graph(adsetId, { daily_budget: String(Math.max(100, Math.round(usd * 100))) }, "POST"); },
   createAd,
   // Meta-enforced cap: the campaign can never spend more than (spent so far + what is left this month)
+  // audience change: the full targeting object as read from the ad set, with the new values
+  async setTargeting(adsetId, targeting) { await graph(adsetId, { targeting: J(targeting) }, "POST"); },
   async setSpendCap(campaignId, usdTotal) { await graph(campaignId, { spend_cap: String(Math.max(10000, Math.ceil(usdTotal * 100))) }, "POST"); },
 };
 
