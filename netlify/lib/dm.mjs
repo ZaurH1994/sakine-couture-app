@@ -2,6 +2,10 @@
 // Read-only: nothing is ever sent to clients.
 import { graph, pageToken, PAGE_ID, IG_USER_ID } from "./meta.mjs";
 import { botStore, bakuToday, addDays } from "./telegram.mjs";
+import { createHash } from "node:crypto";
+
+const hkey = (k) => createHash("sha1").update(k).digest("hex").slice(0, 24);
+const shortcode = (link) => { const m = /instagram\.com\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/.exec(link || ""); return m ? m[1] : null; };
 
 const KEEP_DAYS = 60, TEXT_MAX = 240, PAGES_PER_RUN = 8;
 const bakuTime = (iso) => new Date(new Date(iso).getTime() + 4 * 3600000); // Baku = UTC+4, no DST
@@ -12,7 +16,13 @@ export async function syncDMs(context) {
   const cache = (await st.get("dm/convs", { type: "json" })) || {};
   const state = (await st.get("dm/state", { type: "json" })) || {};
   const tok = await pageToken();
-  const fields = "updated_time,messages.limit(20){created_time,from,message}";
+  const fields = "updated_time,messages.limit(20){created_time,from,message,shares{link},story{reply_to{id}},attachments{image_data{url}}}";
+  // which post a message points to: a shared post of ours, or a reply to a story our system posted
+  const media = await graph(`${IG_USER_ID}/media`, { fields: "id,permalink", limit: 100 });
+  const byCode = new Map((media.data || []).map((m) => [shortcode(m.permalink), m.id]));
+  const storyMap = new Map(((await st.get("stories/history", { type: "json" })) || []).filter((h) => h.storyId).map((h) => [h.storyId, h.mediaId]));
+  const queue = (await st.get("dm/vision-queue", { type: "json" })) || {};
+  let downloads = 0;
   let after = state.cursor || null, pages = 0, stop = false;
   const startedAt = state.backfill ? state.startedAt : new Date().toISOString();
   const since = state.lastSync ? new Date(new Date(state.lastSync).getTime() - 2 * 3600000) : null;
@@ -23,9 +33,31 @@ export async function syncDMs(context) {
     pages++;
     for (const c of j.data || []) {
       if (since && !state.backfill && new Date(c.updated_time) < since) { stop = true; break; }
-      const msgs = ((c.messages && c.messages.data) || []).map((m) => ({
-        t: m.created_time, biz: m.from && m.from.id === IG_USER_ID, x: (m.message || "").slice(0, TEXT_MAX),
-      })).sort((a, b) => a.t.localeCompare(b.t));
+      const msgs = [];
+      for (const m of (c.messages && c.messages.data) || []) {
+        const biz = m.from && m.from.id === IG_USER_ID;
+        const o = { t: m.created_time, biz, x: (m.message || "").slice(0, TEXT_MAX) };
+        if (!biz) {
+          const share = m.shares && m.shares.data && m.shares.data[0] && m.shares.data[0].link;
+          const code = shortcode(share);
+          if (code && byCode.has(code)) o.p = byCode.get(code);
+          const sid = m.story && m.story.reply_to && m.story.reply_to.id;
+          if (sid && storyMap.has(sid)) o.p = storyMap.get(sid);
+          const img = m.attachments && m.attachments.data && m.attachments.data[0] && m.attachments.data[0].image_data && m.attachments.data[0].image_data.url;
+          if (img) {
+            o.img = hkey(c.id + m.created_time);
+            // keep a private copy (Meta's photo links expire) for the weekly photo matching
+            if (!queue[o.img] && downloads < 10 && new Date(m.created_time) > new Date(Date.now() - KEEP_DAYS * 86400000)) {
+              try {
+                const r = await fetch(img);
+                if (r.ok) { await st.set(`dm/img/${o.img}`, await r.arrayBuffer()); queue[o.img] = { t: m.created_time }; downloads++; }
+              } catch {}
+            }
+          }
+        }
+        msgs.push(o);
+      }
+      msgs.sort((a, b) => a.t.localeCompare(b.t));
       const old = cache[c.id] ? cache[c.id].m : [];
       const seen = new Set(old.map((m) => m.t + (m.biz ? 1 : 0)));
       cache[c.id] = { u: c.updated_time, m: old.concat(msgs.filter((m) => !seen.has(m.t + (m.biz ? 1 : 0)))).slice(-60) };
@@ -43,7 +75,9 @@ export async function syncDMs(context) {
   await st.setJSON("dm/state", backfillDone
     ? { lastSync: startedAt, cursor: null, backfill: false }
     : { lastSync: state.lastSync || null, cursor: after, backfill: true, startedAt });
-  const stats = computeStats(cache);
+  await st.setJSON("dm/vision-queue", queue);
+  const vision = (await st.get("dm/vision", { type: "json" })) || {};
+  const stats = computeStats(cache, new Date(), vision);
   await st.setJSON("dm/stats", stats);
   return stats;
 }
@@ -59,10 +93,10 @@ const CATS = [
   ["📸 Фото / видео", /foto|şəkil|sekil|video|видео|фото/i],
 ];
 
-export function computeStats(cache, now = new Date()) {
+export function computeStats(cache, now = new Date(), vision = {}) {
   const today = bakuToday(now), d7 = addDays(today, -6), d30 = addDays(today, -29);
   let newToday = 0, newWeek = 0;
-  const unanswered = [], speeds = [], hours = {}, wdays = {}, cats = {};
+  const unanswered = [], speeds = [], hours = {}, wdays = {}, cats = {}, asked = {};
   const WD = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
   for (const c of Object.values(cache)) {
     const m = c.m; if (!m.length) continue;
@@ -74,6 +108,8 @@ export function computeStats(cache, now = new Date()) {
     for (let i = 0; i < m.length; i++) {
       const x = m[i]; if (x.biz) continue;
       const d = day(x.t);
+      const post = x.p || (x.img && vision[x.img] && vision[x.img] !== "none" ? vision[x.img] : null);
+      if (post && d >= d30) asked[post] = (asked[post] || 0) + 1;
       if (d >= d30) { const bt = bakuTime(x.t); hours[bt.getUTCHours()] = (hours[bt.getUTCHours()] || 0) + 1; wdays[WD[bt.getUTCDay()]] = (wdays[WD[bt.getUTCDay()]] || 0) + 1; }
       if (d >= d7) {
         for (const [name, re] of CATS) if (re.test(x.x)) cats[name] = (cats[name] || 0) + 1;
@@ -89,7 +125,7 @@ export function computeStats(cache, now = new Date()) {
     at: now.toISOString(), convs: Object.keys(cache).length, newToday, newWeek,
     unanswered: unanswered.length, oldestWaitMin: unanswered.length ? Math.max(...unanswered) : 0,
     medianReplyMin: speeds.length ? speeds[Math.floor(speeds.length / 2)] : null, replies: speeds.length,
-    hours, wdays, cats,
+    hours, wdays, cats, asked,
   };
 }
 
@@ -103,9 +139,10 @@ export const dmTexts = {
     const days = Object.entries(s.wdays).sort((a, b) => b[1] - a[1]).map(([d, n]) => `${d} ${n}`).join(" · ");
     return `<b>⏰ Когда пишут (30 дней)</b>\n\nПиковые часы: <b>${top || "—"}</b>\nПо дням: ${days || "—"}`;
   },
-  asks: (s) => {
+  asks: (s, named = []) => {
     const rows = Object.entries(s.cats).sort((a, b) => b[1] - a[1]);
-    return `<b>🔥 Что спрашивают (7 дней)</b>\n\n` + (rows.length ? rows.map(([k, n]) => `${k}: ${n}`).join("\n") : "Пока мало сообщений.") +
-      `\n\n<i>Подсчёт по ключевым словам (AZ/RU) в сообщениях клиенток.</i>`;
+    const top = named.length ? "<b>Самые запрашиваемые платья (30 дней):</b>\n" + named.map(([n, c]) => `• ${n} — ${c}`).join("\n") + "\n\n" : "";
+    return `<b>🔥 Что спрашивают</b>\n\n` + top + "<b>Вопросы (7 дней):</b>\n" + (rows.length ? rows.map(([k, n]) => `${k}: ${n}`).join("\n") : "Пока мало сообщений.") +
+      `\n\n<i>Платья — по пересланным постам, ответам на сторис и фото (фото сверяются раз в неделю). Вопросы — по ключевым словам AZ/RU.</i>`;
   },
 };

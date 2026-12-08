@@ -78,10 +78,10 @@ export function rankCandidates(cands, { learn = {}, tags = {}, dressValue = {}, 
     const o = org[i] / orgMax;
     const p = perf[i] != null ? perf[i] / perfMax : o;            // not yet shown as a story: assume its organic strength
     const v = dress ? (dressValue[dress] != null ? dressValue[dress] : 0.5) : 0.4;
-    const q = dress ? (demand[dress] || 0) : 0;
+    const q = Math.max(demand[c.id] || 0, dress ? demand[dress] || 0 : 0); // what clients ask for in DMs
     const n = (media[c.id] || {}).n || 0;
     const explore = 0.15 * Math.sqrt(Math.log(shows + 2) / (n + 1));
-    return { ...c, dress, score: 0.3 * o + 0.3 * p + 0.3 * v + 0.1 * q + explore };
+    return { ...c, dress, score: 0.25 * o + 0.3 * p + 0.25 * v + 0.2 * q + explore };
   }).sort((a, b) => b.score - a.score);
 }
 // Rules: same post not within 14 days; same dress max once a day and 3 times a week; no format over 60% of the day.
@@ -102,6 +102,17 @@ export function pickPosts(ranked, { history = [], bad = [], today, n = 5 }) {
   const v = out.filter((c) => c.kind === "VIDEO"), p = out.filter((c) => c.kind !== "VIDEO"), mixed = [];
   while (v.length || p.length) { if (p.length) mixed.push(p.shift()); if (v.length) mixed.push(v.shift()); }
   return { chosen: mixed.slice(0, n), backups: ranked.filter((c) => !out.includes(c) && !badSet.has(c.id)).slice(0, 6) };
+}
+// DM demand per post and per dress (30 days), scaled 0..1.
+export function demandMap(stats, tags = {}) {
+  const raw = {};
+  for (const [post, n] of Object.entries((stats && stats.asked) || {})) {
+    raw[post] = (raw[post] || 0) + n;
+    const d = tags[post]; if (d && d !== "none") raw[d] = (raw[d] || 0) + n;
+  }
+  const mx = Math.max(1, ...Object.values(raw)), out = {};
+  for (const [k, v] of Object.entries(raw)) out[k] = v / mx;
+  return out;
 }
 // Money per dress from the app (last 180 days): revenue + 40 ₼ per rental, scaled 0..1.
 export function dressValues(records, today) {
@@ -152,7 +163,7 @@ export async function makePlan(context, { force = false } = {}) {
   const [online, latest] = await Promise.all([onlineFollowers(), loadLatest(context).catch(() => null)]);
   const n = storiesCount(today, settings.countAdj || 0);
   const times = pickSlots(scoreHours({ online, storyReach }), n);
-  const ranked = rankCandidates(await loadCandidates(today), { learn, tags, dressValue: dressValues(latest && latest.records, today) });
+  const ranked = rankCandidates(await loadCandidates(today), { learn, tags, dressValue: dressValues(latest && latest.records, today), demand: demandMap(await get("dm/stats", {}), tags) });
   const { chosen, backups } = pickPosts(ranked, { history, bad, today, n });
   const plan = {
     date: today, createdAt: new Date().toISOString(), paused: !!settings.paused,

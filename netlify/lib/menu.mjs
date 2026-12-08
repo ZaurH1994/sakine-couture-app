@@ -157,6 +157,20 @@ async function storyResults(st, context) {
   ].filter(Boolean).join("\n");
 }
 
+// Most requested dresses: posts clients pointed at, grouped by the dress tagged on each post.
+async function askedNames(context, s) {
+  const st = botStore(context);
+  const tags = (await st.get("tags", { type: "json" })) || {};
+  const latest = await loadLatest(context).catch(() => null);
+  const names = new Map(((latest && latest.records.dresses) || []).map((d) => [d.id, d.name]));
+  const agg = new Map();
+  for (const [post, n] of Object.entries(s.asked || {})) {
+    const t = tags[post], label = t && t !== "none" ? names.get(t) || "платье" : "неотмеченный пост";
+    agg.set(label, (agg.get(label) || 0) + n);
+  }
+  return [...agg.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+}
+
 // ---------- dress tagging: which dress is in which post (once per post) ----------
 export async function sendNextTag(context, chatId) {
   const st = botStore(context);
@@ -199,7 +213,7 @@ export async function route(text, context, chatId) {
   const data = async () => { const d = await loadLatest(context); if (!d) throw new Error("В облаке пока нет данных приложения."); return d; };
   const dm = async (f) => {
     const s = await st.get("dm/stats", { type: "json" });
-    return s ? f(s) : "Данные Директа собираются — загляните через час.";
+    return s ? await f(s) : "Данные Директа собираются — загляните через час.";
   };
   switch (t) {
     case "/start": case "/menu": case BACK: return { text: "Главное меню 👇", menu: "main" };
@@ -230,7 +244,7 @@ export async function route(text, context, chatId) {
     case "⏳ Без ответа": return { text: await dm(dmTexts.waiting), menu: "clients" };
     case "⚡ Скорость ответа": return { text: await dm(dmTexts.speed), menu: "clients" };
     case "⏰ Когда пишут": return { text: await dm(dmTexts.when), menu: "clients" };
-    case "🔥 Что спрашивают": return { text: await dm(dmTexts.asks), menu: "clients" };
+    case "🔥 Что спрашивают": return { text: await dm(async (s) => dmTexts.asks(s, await askedNames(context, s))), menu: "clients" };
 
     case "👥 Кто имеет доступ": {
       const p = await getPeople(st);
