@@ -2,7 +2,7 @@
 // Setup verified against Meta docs (Dec 2026): objective OUTCOME_ENGAGEMENT, ad set destination INSTAGRAM_DIRECT,
 // optimization CONVERSATIONS, billing IMPRESSIONS; creative = existing post + "Send message" (INSTAGRAM_MESSAGE).
 import { graph, IG_USER_ID, PAGE_ID } from "./meta.mjs";
-import { AD_ACCOUNT, log, saveSettings, getSettings, monthSpend, plannedDaily } from "./ads.mjs";
+import { AD_ACCOUNT, log, saveSettings, getSettings, monthSpend, plannedDaily, isBlockedCreate } from "./ads.mjs";
 import { bakuToday } from "./telegram.mjs";
 import { loadCandidates, scorePost, demandMap } from "./stories.mjs";
 
@@ -97,9 +97,13 @@ export async function setupCampaign(context, st) {
   for (const p of ranked) {
     if (activeAds.length >= 4) break;
     try { const id = await createAd(main.id, { id: p.id, name: `Пост ${p.ts.slice(0, 10)}` }); activeAds.push(id); adPosts[id] = p.id; }
-    catch (e) { errors.push(String(e.message).slice(0, 160)); }
+    catch (e) {
+      errors.push(String(e.message).slice(0, 160));
+      if (isBlockedCreate(e)) break; // app not Live yet: the owner adds the starting ads by hand, the system adopts them
+    }
   }
-  await saveSettings(st, { campaignId: camp.id, adsetId: main.id, testAdsetId: main.id, activeAds, adPosts, startedAt: today, campaignSpentBase: 0 });
+  await saveSettings(st, { campaignId: camp.id, adsetId: main.id, testAdsetId: main.id, activeAds, adPosts, startedAt: today, campaignSpentBase: 0,
+    creationBlocked: errors.some((x) => /development mode|capability|must be in public/i.test(x)) });
   await log(st, `Создана новая кампания: ${activeAds.length} объявления, бюджет на сегодня $${daily.toFixed(2)} (кампания пока на паузе)`);
   return { ok: true, campaignId: camp.id, ads: activeAds.length, daily, errors };
 }

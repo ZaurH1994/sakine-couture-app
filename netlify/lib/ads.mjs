@@ -17,6 +17,7 @@ const MAX_ACTIVE = 4, TEST_SHARE = 0.15, TEST_DAYS = 5, MIN_DAILY = 3;
 const WEIGHT = { 0: 1.0, 1: 1.25, 2: 0.85, 3: 0.85, 4: 1.0, 5: 1.25, 6: 1.25 };
 const num = (x) => parseFloat(x) || 0;
 const wd = (iso) => new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10))).getUTCDay();
+export const isBlockedCreate = (e) => /development mode|does not have the capability|must be in public/i.test(String(e && e.message));
 export const conv = (row) => num(((row && row.actions) || []).find((a) => a.action_type === MSG)?.value);
 
 // ---------- settings & log ----------
@@ -153,6 +154,18 @@ export async function manage(context, creator, { dry = false } = {}) {
   const cpcs = main.filter((p) => p.conv >= 3).map((p) => p.spend / p.conv);
   const med = median(cpcs) || 1.0;
   const active = new Set(S.activeAds || []);
+  try {
+    const live = await graph(`${S.adsetId}/ads`, { fields: "id,name,status,creative{effective_instagram_media_id}", limit: 100 });
+    for (const a of live.data || []) {
+      if (a.status === "ACTIVE" && !active.has(a.id)) {
+        active.add(a.id);
+        const mid = a.creative && a.creative.effective_instagram_media_id;
+        if (mid) (S.adPosts = S.adPosts || {})[a.id] = mid;
+        changes.push(`Подключено объявление «${a.name}»`);
+      }
+      if (a.status !== "ACTIVE") active.delete(a.id);
+    }
+  } catch {}
   for (const p of main) {
     if (!active.has(p.id)) continue;
     const cpc = p.conv ? p.spend / p.conv : Infinity;
@@ -193,7 +206,10 @@ export async function manage(context, creator, { dry = false } = {}) {
     const p = fresh.shift();
     if (!dry) {
       try { const id = await creator.createAd(S.adsetId, { id: p.id, name: `Пост ${p.ts.slice(0, 10)}` }); active.add(id); (S.adPosts = S.adPosts || {})[id] = p.id; }
-      catch (e) { S.retired = [...(S.retired || []), p.id]; continue; } // not allowed as an ad (e.g. music rights): skip for good
+      catch (e) {
+        if (isBlockedCreate(e)) { S.creationBlocked = true; S.wanted = p.id; break; }  // app not Live yet: ask for a manual ad, try nothing else
+        S.retired = [...(S.retired || []), p.id]; continue;                           // not allowed as an ad (e.g. music rights): skip for good
+      }
     }
     changes.push(`Добавлено объявление: пост от ${human(p.ts.slice(0, 10))}`);
   }
@@ -205,15 +221,28 @@ export async function manage(context, creator, { dry = false } = {}) {
       const name = `Тест ${post.slice(-4)}`;
       if (!dry) {
         try { const adId = await creator.createAd(S.testAdsetId, { id: post, name }); (S.tests = S.tests || []).push({ post, adId, name, started: today, status: "testing" }); }
-        catch (e) { (S.tests = S.tests || []).push({ post, name, started: today, status: "lost", note: "не допущен Meta" }); continue; }
+        catch (e) {
+          if (isBlockedCreate(e)) { S.creationBlocked = true; S.wanted = S.wanted || post; break; }
+          (S.tests = S.tests || []).push({ post, name, started: today, status: "lost", note: "не допущен Meta" }); continue;
+        }
       }
       changes.push(`Начат тест поста (${requests.some((r) => r.post === post) ? "по просьбе" : "новый пост"})`);
     }
     if (!dry) await st.setJSON("ads/requests", requests.filter((r) => !toTest.includes(r.post)));
   }
 
+  // until the app is Live: once a week, ask in Telegram to add the next best post as an ad by hand
+  if (!dry && S.creationBlocked && S.wanted && (!S.askedWantedOn || S.askedWantedOn <= addDays(today, -7)) && active.size < MAX_ACTIVE) {
+    const p = posts.find((x) => x.id === S.wanted);
+    if (p) {
+      const text = `📣 Для рекламы нужен ещё один пост (в рекламе сейчас ${active.size} из ${MAX_ACTIVE}).\n\nДобавьте как объявление этот ${p.kind === "VIDEO" ? "рилс" : "пост"} от ${human(p.ts.slice(0, 10))}: ${p.permalink}\n\nAds Manager → кампания «Sakiné · Директ · Баку (авто)» → группа «Основная — женщины Баку» → + Создать объявление → «Использовать существующую публикацию» → этот пост → кнопка «Отправить сообщение» → Опубликовать.\n\n(Это нужно только пока Meta-приложение не опубликовано.)`;
+      for (const person of await getPeople(st)) { try { await send(person.chat_id, text); } catch {} }
+      S.askedWantedOn = today;
+    }
+  }
   if (!dry) {
-    await saveSettings(st, { activeAds: [...active], retired: S.retired || [], tests: S.tests || [], adPosts: S.adPosts || {}, lastRun: today, lastDaily: daily });
+    await saveSettings(st, { activeAds: [...active], retired: S.retired || [], tests: S.tests || [], adPosts: S.adPosts || {}, lastRun: today, lastDaily: daily,
+      creationBlocked: !!S.creationBlocked, wanted: S.wanted || null, askedWantedOn: S.askedWantedOn || null });
     for (const c of changes) await log(st, c);
   }
   return { spent, daily, mainBudget, changes };
