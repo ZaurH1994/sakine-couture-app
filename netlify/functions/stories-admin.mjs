@@ -17,7 +17,7 @@ export default async (req, context) => {
     }
     const plan = await st.get(`stories/plan/${bakuToday()}`, { type: "json" });
     const settings = (await st.get("stories/settings", { type: "json" })) || {};
-    return json({ ok: true, paused: !!settings.paused, plan: plan && plan.slots.map((s) => ({ time: s.time, state: s.state, kind: s.media && s.media.kind, error: s.error, errors: s.errors, replaced: !!s.replaced })) });
+    return json({ ok: true, paused: !!settings.paused, plan: plan && plan.slots.map((s) => ({ time: s.time, state: s.state, kind: s.media && s.media.kind, media: s.media && s.media.id, permalink: s.media && s.media.permalink, container: s.container, error: s.error, errors: s.errors, replaced: !!s.replaced })) });
   } catch (e) {
     return json({ ok: false, error: String(e.message).slice(0, 300) }, 500);
   }
