@@ -34,6 +34,9 @@ export default async (req, context) => {
       { command: "free", description: "Свободные платья (дата по желанию)" },
       { command: "week", description: "Итоги недели" },
       { command: "ads", description: "Реклама" },
+      { command: "stories", description: "План сторис на сегодня" },
+      { command: "stories_off", description: "Пауза автосторис" },
+      { command: "stories_on", description: "Включить автосторис" },
       { command: "help", description: "Помощь" },
     ] });
     const me = await tg("getMe", {});
