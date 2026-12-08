@@ -2,7 +2,7 @@
 // /api/ads/season  GET = stored holiday dates, POST {"events":[{name,start,end,source}]} (write key)
 import { json, checkKey } from "../lib/common.mjs";
 import { botStore } from "../lib/telegram.mjs";
-import { getSettings, manage, log } from "../lib/ads.mjs";
+import { getSettings, saveSettings, manage, log } from "../lib/ads.mjs";
 import { writer, setupCampaign, pauseOldCampaigns } from "../lib/ads-write.mjs";
 
 export default async (req, context) => {
@@ -25,6 +25,7 @@ export default async (req, context) => {
     if (action === "status") return json(await getSettings(st));
     if (action === "dry") return json(await manage(context, writer, { dry: true }));
     if (action === "run") return json(await manage(context, writer));
+    if (action === "live") return json(await saveSettings(st, { appLive: url.searchParams.get("on") !== "0" }));
     if (action === "pause-old") return json(await pauseOldCampaigns(st));
     if (action === "setup") return json(await setupCampaign(context, st));
     return json({ error: "unknown_action" }, 400);

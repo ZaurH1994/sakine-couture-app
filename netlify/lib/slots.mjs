@@ -1,0 +1,405 @@
+// Two ad places ("slots") — the hard rule agreed with the owner: never more than 2 ads running.
+//
+// Automatic mode (nobody chose posts):
+//   slot 1 = 🏆 the proven post (cheapest message so far, judged with enough evidence);
+//   slot 2 = 🆕 a challenger: the untested post with the strongest signs, tried for 7 days (up to 14 if Meta spent too
+//            little to judge). If it brings messages cheaper than the proven one, it becomes the proven one.
+//   Cost per message is the number-one measure. Organic reactions and DM demand only break ties between untested posts.
+//
+// Owner mode (the wife picks 1–2 posts in Telegram, for 5 / 10 / 14 / any number of days):
+//   starts the next day at 08:40 and replaces the auto ads (picking 1 replaces the challenger, the proven one stays);
+//   one day before the end she is asked: «Продлить» / «Выбрать другие» / «Хорошо»;
+//   new picks while hers are running: «Заменить завтра в 08:40» or «После окончания текущих»;
+//   days when ads are stopped (pause button, holiday pause, monthly limit) are added to the end of her period.
+//
+// After Meta verification each slot has its own ad set with half the daily money, so Meta cannot starve one ad.
+// Before verification no new ads can be made: both slots live in the one ad set, chosen among the ads that exist there.
+import { graph } from "./meta.mjs";
+import { botStore, bakuToday, addDays, human, send, tg, getPeople } from "./telegram.mjs";
+import { loadCandidates, demandMap } from "./stories.mjs";
+import { AD_ACCOUNT, conv, getSettings, saveSettings, log } from "./ads.mjs";
+
+export const SLOTS = 2;
+const CHALLENGE_DAYS = 7, CHALLENGE_MAX = 14, TRIED_COOLDOWN = 60, PRIOR = 8;
+const num = (x) => parseFloat(x) || 0;
+// conversations per $, pulled towards the average until there is evidence; 1.0 = average, 1.2 = 20% cheaper messages
+export const eff = (spend, c, avg) => ((c + PRIOR) / (spend + PRIOR * avg)) * avg;
+const short = (s) => String(s || "").slice(0, 40);
+
+// ---------- what each post has done as an ad (all campaigns, last 180 days) ----------
+export async function postHistory(today) {
+  const [ads, ins] = await Promise.all([
+    graph(`${AD_ACCOUNT}/ads`, { fields: "id,name,status,adset_id,creative{effective_instagram_media_id}", limit: 200 }),
+    graph(`${AD_ACCOUNT}/insights`, { fields: "ad_id,spend,actions", level: "ad", limit: 500,
+      time_range: JSON.stringify({ since: addDays(today, -180), until: addDays(today, -1) }) }),
+  ]);
+  const postOf = {}, adsByPost = {}, byPost = {};
+  for (const a of ads.data || []) {
+    const p = a.creative && a.creative.effective_instagram_media_id;
+    if (!p) continue;
+    postOf[a.id] = p;
+    (adsByPost[p] = adsByPost[p] || []).push({ id: a.id, name: a.name, status: a.status, adset: a.adset_id });
+  }
+  for (const r of ins.data || []) {
+    const p = postOf[r.ad_id]; if (!p) continue;
+    const h = (byPost[p] = byPost[p] || { spend: 0, conv: 0 });
+    h.spend += num(r.spend); h.conv += conv(r);
+  }
+  return { byPost, adsByPost };
+}
+async function perfSince(adId, since, until) {
+  if (since > until) return { spend: 0, conv: 0, freq: 0 };
+  const j = await graph(`${adId}/insights`, { fields: "spend,actions,frequency", time_range: JSON.stringify({ since, until }) });
+  const r = (j.data && j.data[0]) || {};
+  return { spend: num(r.spend), conv: conv(r), freq: num(r.frequency) };
+}
+
+// ---------- choosing ----------
+// candidates: [{ post, name, adId?, adset?, organic?, demand? }]
+export function rankProven(cands, hist, avg) {
+  return cands.filter((c) => hist[c.post] && hist[c.post].conv >= 3)
+    .map((c) => ({ ...c, score: eff(hist[c.post].spend, hist[c.post].conv, avg) }))
+    .sort((a, b) => b.score - a.score);
+}
+export function rankPotential(cands, hist, avg, S, today) {
+  const tried = S.tried || {};
+  const orgs = cands.map((c) => c.organic || 0).filter((x) => x > 0).sort((a, b) => a - b);
+  const medOrg = orgs.length ? orgs[Math.floor(orgs.length / 2)] : 0;
+  return cands.filter((c) => !(tried[c.post] && tried[c.post] > addDays(today, -TRIED_COOLDOWN)))
+    .map((c) => {
+      const h = hist[c.post] || { spend: 0, conv: 0 };
+      let s = eff(h.spend, h.conv, avg);                                                      // evidence first
+      if (medOrg && c.organic) s += Math.max(-0.1, Math.min(0.1, 0.1 * (c.organic / medOrg - 1)));  // reactions per person reached
+      s += Math.min(0.1, 0.05 * (c.demand || 0));                                             // clients asked about it in DMs
+      if (h.spend < 2 * avg) s += 0.05;                                                       // barely tested: give it a chance
+      return { ...c, score: s };
+    })
+    .sort((a, b) => b.score - a.score);
+}
+
+// ---------- applying ----------
+async function adsetFor(i, S, creator, dry) {
+  if (i === 0 || !S.appLive) return S.adsetId;
+  if (!S.adset2Id && !dry) {                                   // after verification: a second ad set with the same audience
+    const j = await graph(`${S.adsetId}/copies`, { deep_copy: "false", status_option: "PAUSED" }, "POST");
+    S.adset2Id = j.copied_adset_id;
+    await graph(S.adset2Id, { name: "Слот 2 — женщины Баку" }, "POST").catch(() => {});
+  }
+  return S.adset2Id || S.adsetId;
+}
+// Put a candidate live in slot i; returns the ad id. Reuses an existing ad of the same post in that ad set when possible.
+async function activate(i, cand, S, creator, hist, dry) {
+  const adset = await adsetFor(i, S, creator, dry);
+  const existing = (hist.adsByPost[cand.post] || []).find((a) => a.adset === adset && a.status !== "DELETED" && a.status !== "ARCHIVED")
+    || (cand.adId && cand.adset === adset ? { id: cand.adId } : null);
+  if (existing) { if (!dry) await creator.setStatus(existing.id, "ACTIVE"); return { adId: existing.id, adset: existing.adset || adset }; }
+  if (!S.appLive) throw new Error("до верификации Meta новые объявления создавать нельзя");
+  if (dry) return { adId: "new", adset };
+  return { adId: await creator.createAd(adset, { id: cand.post, name: cand.name }), adset };
+}
+
+// ---------- the daily slot manager (called from manage() at 08:40) ----------
+export async function manageSlots(context, S, creator, { today, shouldRun, avg, dry = false }) {
+  const st = botStore(context), changes = [], pausedNow = new Set();
+  const hist = await postHistory(today);
+  let slots = (S.slots || []).slice(0, SLOTS);
+
+  // candidates: ads that exist in our ad sets (always) + the account's posts (after verification)
+  const ours = new Set([S.adsetId, S.adset2Id].filter(Boolean));
+  const cands = [];
+  for (const [post, list] of Object.entries(hist.adsByPost)) {
+    const a = list.find((x) => ours.has(x.adset) && x.status !== "DELETED" && x.status !== "ARCHIVED");
+    if (a) cands.push({ post, name: a.name, adId: a.id, adset: a.adset });
+  }
+  if (S.appLive) {
+    try {
+      const posts = await loadCandidates(today);
+      const tags = (await st.get("tags", { type: "json" })) || {};
+      const demand = demandMap((await st.get("dm/stats", { type: "json" })) || {}, tags);
+      for (const p of posts) {
+        const organic = p.ins && p.ins.reach ? ((p.ins.saved || 0) + (p.ins.shares || 0)) / p.ins.reach : 0;
+        const c = cands.find((x) => x.post === p.id);
+        if (c) Object.assign(c, { organic, demand: demand[p.id] || 0 });
+        else cands.push({ post: p.id, name: `Пост ${human(p.ts.slice(0, 10))}`, organic, demand: demand[p.id] || 0, permalink: p.permalink });
+      }
+    } catch {}
+  }
+  const nameOf = (post) => (cands.find((c) => c.post === post) || {}).name || "пост";
+
+  // 0) drop slots whose ad was deleted by hand
+  slots = slots.filter((s) => (hist.adsByPost[s.post] || []).some((a) => a.id === s.adId && a.status !== "DELETED" && a.status !== "ARCHIVED"));
+
+  // 1) days without ads are added to the owner's period
+  if (!shouldRun && S.extendedOn !== today) {
+    for (const s of slots) if (s.source === "owner") s.until = addDays(s.until, 1);
+    S.extendedOn = today;
+  }
+
+  // 2) owner periods that end today; the next chosen posts (queued) start in their place
+  for (const s of slots.filter((x) => x.source === "owner" && x.until <= today)) {
+    if (!dry) await creator.setStatus(s.adId, "PAUSED");
+    pausedNow.add(s.adId);
+    changes.push(`Срок рекламы «${short(s.name)}» закончился`);
+    slots = slots.filter((x) => x !== s);
+  }
+  if (!S.pending && (S.queue || []).length && !slots.some((x) => x.source === "owner")) {
+    const q = S.queue.shift();
+    S.pending = { ...q, startOn: today };
+  }
+
+  // 3) the owner's chosen posts start
+  if (S.pending && S.pending.startOn <= today) {
+    const plan = S.pending; S.pending = null;
+    const owners = slots.filter((x) => x.source === "owner");
+    const freeNo = () => [0, 1].find((n) => !slots.some((x) => x.slot === n));
+    let targets;
+    if (plan.posts.length >= 2) targets = [0, 1];
+    else {
+      const pick = (plan.replaceAdId && slots.find((x) => x.adId === plan.replaceAdId))
+        || (plan.mode === "now" && owners[0])                                      // "replace": her current post makes room
+        || slots.find((x) => x.source === "auto" && x.role === "challenger")       // otherwise the proven auto ad stays
+        || slots.find((x) => x.source === "auto");
+      targets = [pick ? pick.slot : freeNo() ?? 1];
+    }
+    for (let k = 0; k < plan.posts.length; k++) {
+      const sn = targets[k], p = plan.posts[k], old = slots.find((x) => x.slot === sn);
+      try {
+        const r = await activate(sn, { post: p.id, name: p.name }, S, creator, hist, dry);
+        if (old && old.adId !== r.adId) { if (!dry) await creator.setStatus(old.adId, "PAUSED"); pausedNow.add(old.adId); }
+        slots = slots.filter((x) => x !== old);
+        slots.push({ slot: sn, adId: r.adId, adset: r.adset, post: p.id, name: p.name, source: "owner", role: "owner", started: today, until: addDays(today, plan.days) });
+        changes.push(`👩 В рекламе выбранный пост «${short(p.name)}» до ${human(addDays(today, plan.days))} 08:40`);
+      } catch (e) {
+        changes.push(`⚠️ Пост «${short(p.name)}» не удалось запустить: ${String(e.message).slice(0, 100)}`);
+        if (!dry) for (const person of await getPeople(st)) { try { await send(person.chat_id, `⚠️ Meta не приняла пост «${short(p.name)}» в рекламу: ${String(e.message).slice(0, 150)}\nЕго место займёт лучший пост, выбранный системой. Можно выбрать другой: 📣 Реклама → ➕ Продвигать пост.`); } catch {} }
+      }
+    }
+  }
+
+  // 4) automatic places
+  const ownerN = slots.filter((x) => x.source === "owner").length;
+  const autoNeed = SLOTS - ownerN;
+  let auto = slots.filter((x) => x.source === "auto");
+  const inUse = () => new Set(slots.map((x) => x.post));
+  const pause = async (s, why) => { if (!dry) await creator.setStatus(s.adId, "PAUSED"); pausedNow.add(s.adId); slots = slots.filter((x) => x !== s); changes.push(why); };
+  const yesterday = addDays(today, -1);
+
+  if (shouldRun) {
+    // 4a) challenger finished its trial?
+    const ch = auto.find((x) => x.role === "challenger"), champ = auto.find((x) => x.role === "champion");
+    if (ch && ch.started <= addDays(today, -CHALLENGE_DAYS)) {
+      const a = await perfSince(ch.adId, ch.started, yesterday);
+      const enough = a.spend >= 4 * avg || ch.started <= addDays(today, -CHALLENGE_MAX);
+      if (enough) {
+        const b = champ ? await perfSince(champ.adId, ch.started, yesterday) : { spend: 0, conv: 0 };
+        const eA = eff(a.spend, a.conv, avg), eB = champ ? eff(b.spend, b.conv, avg) : 0;
+        const cpc = (x) => (x.conv ? "$" + (x.spend / x.conv).toFixed(2) : "нет переписок");
+        S.tried = { ...(S.tried || {}), [ch.post]: today };
+        if (a.conv >= 2 && eA > eB * 1.05) {
+          if (champ) await pause(champ, `🏆 «${short(ch.name)}» (${cpc(a)}) дешевле, чем «${short(champ.name)}» (${cpc(b)}) — теперь он главный`);
+          ch.role = "champion"; ch.started = today;
+        } else await pause(ch, `🆕 Проба «${short(ch.name)}» окончена: ${cpc(a)} за переписку — не лучше главного, остановлен`);
+      }
+    }
+    // 4b) the proven ad got tired (people saw it too often and messages got dear)?
+    const c2 = slots.find((x) => x.source === "auto" && x.role === "champion");
+    if (c2 && c2.started <= addDays(today, -7)) {
+      const w = await perfSince(c2.adId, addDays(today, -7), yesterday);
+      if (w.freq > 3.5 && w.spend >= 10 && (!w.conv || w.spend / w.conv > 1.5 * avg)) {
+        S.tried = { ...(S.tried || {}), [c2.post]: today };
+        await pause(c2, `😴 «${short(c2.name)}» примелькался (частота ${w.freq.toFixed(1)}) и стал дорогим — заменяю`);
+      }
+    }
+    // 4c) keep the right number of auto places, then fill them: proven first, then a challenger
+    auto = slots.filter((x) => x.source === "auto");
+    while (auto.length > autoNeed) { const s = auto.find((x) => x.role === "challenger") || auto[auto.length - 1]; await pause(s, `Место «${short(s.name)}» занято выбранным постом`); auto = slots.filter((x) => x.source === "auto"); }
+    const free = () => cands.filter((c) => !inUse().has(c.post));
+    if (auto.length < autoNeed && !auto.some((x) => x.role === "champion")) {
+      const best = rankProven(free(), hist.byPost, avg)[0] || rankPotential(free(), hist.byPost, avg, S, today)[0];
+      if (best) await fill(best, "champion");
+      auto = slots.filter((x) => x.source === "auto");
+    }
+    if (auto.length < autoNeed) {
+      // all tried recently (small choice before verification)? then the one tried longest ago gets another turn
+      const next = rankPotential(free(), hist.byPost, avg, S, today)[0]
+        || free().sort((x, y) => String((S.tried || {})[x.post] || "").localeCompare(String((S.tried || {})[y.post] || "")))[0];
+      if (next) await fill(next, "challenger");
+    }
+  }
+  async function fill(cand, role) {
+    const i = [0, 1].find((k) => !slots.some((x) => x.slot === k)) ?? 1;
+    try {
+      const { adId, adset } = await activate(i, cand, S, creator, hist, dry);
+      slots.push({ slot: i, adId, adset, post: cand.post, name: cand.name, source: "auto", role, started: today });
+      const h = hist.byPost[cand.post];
+      changes.push(role === "champion"
+        ? `🏆 Главное объявление: «${short(cand.name)}»${h && h.conv ? ` — $${(h.spend / h.conv).toFixed(2)} за переписку раньше` : ""}`
+        : `🆕 Проба на ${CHALLENGE_DAYS} дней: «${short(cand.name)}»`);
+    } catch (e) {
+      S.tried = { ...(S.tried || {}), [cand.post]: today };
+      changes.push(`⚠️ «${short(cand.name)}» не запущен: ${String(e.message).slice(0, 80)}`);
+    }
+  }
+
+  // 5) hard limit: every other ad in our ad sets is switched off
+  const keep = new Set(slots.map((x) => x.adId));
+  for (const list of Object.values(hist.adsByPost)) for (const a of list) {
+    if (ours.has(a.adset) && a.status === "ACTIVE" && !keep.has(a.id) && !pausedNow.has(a.id)) {
+      if (!dry) await creator.setStatus(a.id, "PAUSED");
+      changes.push(`Остановлено «${short(a.name)}» — в рекламе одновременно только 2 поста`);
+    }
+  }
+
+  // 6) the day before an owner period ends: ask what next
+  const ending = slots.filter((x) => x.source === "owner" && x.until === addDays(today, 1));
+  if (ending.length && S.remindedFor !== ending[0].until && !dry) {
+    const names = ending.map((x) => `«${short(x.name)}»`).join(" и ");
+    const res = [];
+    for (const s of ending) { const r = await perfSince(s.adId, s.started, yesterday).catch(() => null); if (r) res.push(`${short(s.name)}: ${r.conv} переп.${r.conv ? `, $${(r.spend / r.conv).toFixed(2)} за переписку` : ""}`); }
+    const kb = { inline_keyboard: [[{ text: "🔁 Продлить", callback_data: "oe:ext" }, { text: "🔄 Выбрать другие", callback_data: "oe:oth" }], [{ text: "👌 Хорошо", callback_data: "oe:ok" }]] };
+    for (const p of await getPeople(st)) { try { await send(p.chat_id, `⏰ Реклама ${names} закончится завтра, ${human(ending[0].until)} в 08:40.${res.length ? "\n\nРезультат:\n" + res.map((x) => "• " + x).join("\n") : ""}\n\nЧто дальше?`, { reply_markup: kb }); } catch {} }
+    S.remindedFor = ending[0].until;
+  }
+
+  S.slots = slots;
+  S.activeAds = slots.map((x) => x.adId);
+  S.adPosts = Object.fromEntries(slots.map((x) => [x.adId, x.post]));
+  S.adsetsInUse = [...new Set(slots.map((x) => x.adset || S.adsetId))];
+  if (!S.adsetsInUse.length) S.adsetsInUse = [S.adsetId];
+  return changes;
+}
+
+// ======================= Telegram: the owner chooses posts =======================
+const PK = (chat) => `pick/${chat}`;
+const ownerSlots = (S) => (S.slots || []).filter((x) => x.source === "owner");
+const ownerEnd = (S) => ownerSlots(S).map((x) => x.until).sort().pop();
+
+export async function startPick(context, chatId, kind = "new") {
+  const st = botStore(context), S = await getSettings(st), today = bakuToday();
+  if (!S.appLive) return "⏳ Выбор постов для рекламы заработает после верификации Meta.\nСейчас система сама держит в рекламе 2 лучших поста.";
+  const posts = (await loadCandidates(today)).slice(0, 8);
+  await st.setJSON(PK(chatId), { kind, posts: [], offered: posts.map((p) => ({ id: p.id, name: `${p.kind === "VIDEO" ? "Рилс" : "Пост"} ${human(p.ts.slice(0, 10))}` })) });
+  for (const p of posts) {
+    const kb = { inline_keyboard: [[{ text: "☑️ Выбрать", callback_data: `pk:${p.id}` }]] };
+    const cap = `${p.kind === "VIDEO" ? "🎬 Рилс" : "📷 Пост"} от ${human(p.ts.slice(0, 10))}`;
+    try { await tg("sendPhoto", { chat_id: chatId, photo: p.thumb || p.url, caption: cap, reply_markup: kb }); }
+    catch { await send(chatId, `${cap}\n${p.permalink}`, { reply_markup: kb }); }
+  }
+  await send(chatId, "Выберите 1 или 2 поста (не больше двух), затем нажмите «Далее».", { reply_markup: { inline_keyboard: [[{ text: "Далее ➡️", callback_data: "pk:next" }]] } });
+  return "👆 Посты выше";
+}
+
+const DUR_KB = { inline_keyboard: [[{ text: "5 дней", callback_data: "du:5" }, { text: "10 дней", callback_data: "du:10" }, { text: "2 недели", callback_data: "du:14" }], [{ text: "✏️ Своё число дней", callback_data: "du:c" }]] };
+
+async function askDuration(st, chatId, P) {
+  await send(chatId, P.kind === "extend" ? "На сколько дней продлить?" : "На сколько дней запустить рекламу?", { reply_markup: DUR_KB });
+}
+
+// after the number of days is known: say when it starts, then (if her posts are running) ask replace-or-after, then confirm
+async function afterDays(context, chatId, P) {
+  const st = botStore(context), S = await getSettings(st), today = bakuToday(), tomorrow = addDays(today, 1);
+  if (P.kind === "extend") {
+    const end = ownerEnd(S);
+    if (!end) return "Сейчас нет выбранных вами постов в рекламе.";
+    P.newEnd = addDays(end, P.days);
+    await st.setJSON(PK(chatId), P);
+    await send(chatId, `🔁 Продлить до ${human(P.newEnd)} 08:40 (+${P.days} дн.)?`, { reply_markup: { inline_keyboard: [[{ text: "✅ Подтвердить", callback_data: "pc:yes" }, { text: "Отмена", callback_data: "pc:no" }]] } });
+    return "";
+  }
+  const running = ownerSlots(S);
+  if (running.length && !P.mode) {
+    await st.setJSON(PK(chatId), P);
+    const end = ownerEnd(S);
+    await send(chatId, `Сейчас в рекламе ваши посты до ${human(end)} 08:40. Как поступить с новыми?`, { reply_markup: { inline_keyboard: [
+      [{ text: "Заменить завтра в 08:40", callback_data: "pm:now" }], [{ text: `После окончания текущих (${human(end)})`, callback_data: "pm:after" }]] } });
+    return "";
+  }
+  if (P.mode === "now" && P.posts.length === 1 && running.length === 2 && !P.replaceAdId) {
+    await st.setJSON(PK(chatId), P);
+    await send(chatId, "Какой из текущих постов заменить?", { reply_markup: { inline_keyboard: running.map((s) => [{ text: short(s.name), callback_data: `pr:${s.adId}` }]) } });
+    return "";
+  }
+  P.startOn = P.mode === "after" ? ownerEnd(S) : tomorrow;
+  P.until = addDays(P.startOn, P.days);
+  await st.setJSON(PK(chatId), P);
+  const names = P.posts.map((p) => `«${p.name}»`).join(" и ");
+  await send(chatId, `📅 ${names}: реклама начнётся ${P.startOn === tomorrow ? "завтра" : human(P.startOn)} в 08:40 и продлится ${P.days} дн. — до ${human(P.until)} 08:40.`,
+    { reply_markup: { inline_keyboard: [[{ text: "✅ Подтвердить", callback_data: "pc:yes" }, { text: "Отмена", callback_data: "pc:no" }]] } });
+  return "";
+}
+
+export async function ownerDays(context, chatId, n) {
+  const st = botStore(context), P = await st.get(PK(chatId), { type: "json" });
+  if (!P) return "Начните заново: 📣 Реклама → ➕ Продвигать пост.";
+  if (!(n >= 1 && n <= 60)) return "Число дней — от 1 до 60.";
+  P.days = n;
+  return (await afterDays(context, chatId, P)) || "👆";
+}
+
+// all inline buttons of this flow: pk: du: pm: pr: pc: oe:
+export async function ownerCallback(context, chatId, msgId, data) {
+  const st = botStore(context), P = await st.get(PK(chatId), { type: "json" });
+  const [k, v] = [data.slice(0, 2), data.slice(3)];
+  if (k === "oe") {
+    try { await tg("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } }); } catch {}
+    const S = await getSettings(st);
+    if (v === "ok") { await send(chatId, `👌 Хорошо. ${human(ownerEnd(S) || bakuToday())} в 08:40 система сама выберет 2 лучших поста.`); return "Хорошо"; }
+    if (v === "ext") { await st.setJSON(PK(chatId), { kind: "extend", posts: [] }); await askDuration(st, chatId, { kind: "extend" }); return "Продлить"; }
+    if (v === "oth") { await startPick(context, chatId); return "Выберите посты"; }
+    return "";
+  }
+  if (!P) return "Начните заново: 📣 Реклама → ➕ Продвигать пост";
+  if (k === "pk") {
+    if (v === "next") {
+      if (!P.posts.length) return "Сначала выберите пост";
+      await askDuration(st, chatId, P); return "";
+    }
+    const i = P.posts.findIndex((p) => p.id === v);
+    if (i >= 0) P.posts.splice(i, 1);
+    else {
+      if (P.posts.length >= 2) return "Можно выбрать максимум 2 поста";
+      P.posts.push((P.offered || []).find((p) => p.id === v) || { id: v, name: "Пост" });
+    }
+    await st.setJSON(PK(chatId), P);
+    try { await tg("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [[{ text: i >= 0 ? "☑️ Выбрать" : "✅ Выбрано", callback_data: `pk:${v}` }]] } }); } catch {}
+    return i >= 0 ? "Снято" : `Выбрано ${P.posts.length} из 2`;
+  }
+  if (k === "du") {
+    if (v === "c") { await st.setJSON(`await/${chatId}`, { kind: "days" }); await send(chatId, "Напишите число дней (от 1 до 60):"); return ""; }
+    P.days = Number(v);
+    await afterDays(context, chatId, P); return "";
+  }
+  if (k === "pm") { P.mode = v === "after" ? "after" : "now"; await afterDays(context, chatId, P); return ""; }
+  if (k === "pr") { P.replaceAdId = v; await afterDays(context, chatId, P); return ""; }
+  if (k === "pc") {
+    try { await tg("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } }); } catch {}
+    await st.delete(PK(chatId));
+    if (v !== "yes") { await send(chatId, "Отменено."); return "Отменено"; }
+    const S = await getSettings(st);
+    if (P.kind === "extend") {
+      const slots = (S.slots || []).map((x) => (x.source === "owner" ? { ...x, until: P.newEnd } : x));
+      await saveSettings(st, { slots, remindedFor: null });
+      await log(st, `Владелица продлила рекламу до ${P.newEnd}`);
+      await send(chatId, `✅ Продлено до ${human(P.newEnd)} 08:40.`); return "Готово";
+    }
+    const plan = { posts: P.posts, days: P.days, startOn: P.startOn, mode: P.mode || null, replaceAdId: P.replaceAdId || null, by: String(chatId) };
+    if (P.mode === "after") await saveSettings(st, { queue: [...(S.queue || []), plan] });
+    else await saveSettings(st, { pending: plan });
+    await log(st, `Владелица выбрала для рекламы: ${P.posts.map((p) => p.name).join(", ")} на ${P.days} дн. с ${P.startOn}`);
+    await send(chatId, `✅ Готово. Старт ${P.startOn === addDays(bakuToday(), 1) ? "завтра" : human(P.startOn)} в 08:40, до ${human(P.until)} 08:40.\nЗа день до окончания я напомню.`);
+    return "Готово";
+  }
+  return "";
+}
+
+// ---------- text for reports ----------
+export function slotsText(S) {
+  const s = S.slots || [];
+  if (!s.length) return "Сейчас в рекламе: —";
+  const row = (x) => x.source === "owner" ? `👩 «${short(x.name)}» — ваш выбор до ${human(x.until)} 08:40`
+    : x.role === "champion" ? `🏆 «${short(x.name)}» — главный (самые дешёвые переписки)` : `🆕 «${short(x.name)}» — проба с ${human(x.started)}`;
+  const L = ["Сейчас в рекламе (максимум 2):", ...s.map((x) => "• " + row(x))];
+  if (S.pending) L.push(`⏭ С ${human(S.pending.startOn)} 08:40: ${S.pending.posts.map((p) => "«" + p.name + "»").join(" и ")}`);
+  for (const q of S.queue || []) L.push(`⏭ В очереди: ${q.posts.map((p) => "«" + p.name + "»").join(" и ")} на ${q.days} дн.`);
+  return L.join("\n");
+}
