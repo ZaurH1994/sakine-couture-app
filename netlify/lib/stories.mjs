@@ -223,21 +223,36 @@ export async function tick(context, now = new Date()) {
       }
       if (s.state === "notified") { s.msgs = []; for (const p of people) { try { s.msgs.push({ chat: p.chat_id, id: await preview(p.chat_id, s, plan.date, i) }); } catch {} } }
       changed = true;
-    } else if (s.state === "notified" && mins <= 0) {
+    } else if (s.state === "notified") {
+      // Instagram processes the file between the preview and the posting time. Check every tick:
+      // if it refuses the file, switch at once to a backup (photos first: they are ready in seconds)
       try {
-        const c = await graph(s.container, { fields: "status_code" });
-        if (c.status_code === "FINISHED") {
+        const c = await graph(s.container, { fields: "status_code,status" });
+        if (c.status_code === "FINISHED" && mins <= 0) {
           const pub = await graph(`${IG_USER_ID}/media_publish`, { creation_id: s.container }, "POST");
           s.state = "published"; s.storyId = pub.id; s.publishedAt = new Date().toISOString();
           const history = (await st.get("stories/history", { type: "json" })) || [];
           history.push({ mediaId: s.media.id, dressId: s.media.dress || null, date: plan.date, time: s.time, storyId: pub.id });
           await st.setJSON("stories/history", history.slice(-300));
-          for (const m of s.msgs || []) await setCaption(m.chat, m.id, `✅ Опубликовано в ${s.time}`);
-        } else if (c.status_code === "ERROR" || mins < -45) {
-          s.state = "failed"; s.error = c.status_code;
+          for (const m of s.msgs || []) await setCaption(m.chat, m.id, `✅ Опубликовано в ${s.time}${s.replaced ? " (замена)" : ""}`);
+        } else if (c.status_code === "ERROR" || c.status_code === "EXPIRED" || mins < -45) {
+          const why = c.status || c.status_code || "timeout";
           const bad = (await st.get("stories/bad", { type: "json" })) || [];
           bad.push(s.media.id); await st.setJSON("stories/bad", [...new Set(bad)]);
-          for (const m of s.msgs || []) await setCaption(m.chat, m.id, `⚠️ Сторис в ${s.time} не опубликована (Instagram не принял файл).`);
+          s.errors = [...(s.errors || []), `${s.media.kind}: ${String(why).slice(0, 120)}`];
+          const backups = plan.backups || [];
+          const bi = backups.findIndex((b) => b.kind !== "VIDEO");
+          const next = mins > -30 && (s.tries || 0) < 3 ? backups.splice(bi >= 0 ? bi : 0, 1)[0] : null;
+          let ok = false;
+          if (next) {
+            try { s.media = next; s.container = await createContainer(next); s.tries = (s.tries || 0) + 1; s.replaced = true; ok = true; } catch (e) { s.errors.push(String(e.message).slice(0, 120)); }
+          }
+          if (ok) {
+            for (const m of s.msgs || []) await setCaption(m.chat, m.id, `⚠️ Instagram не принял файл для сторис в ${s.time} — публикую замену через несколько минут.`);
+          } else {
+            s.state = "failed"; s.error = String(why).slice(0, 200);
+            for (const m of s.msgs || []) await setCaption(m.chat, m.id, `⚠️ Сторис в ${s.time} не опубликована: Instagram не принял файл, а замену подготовить не успел.`);
+          }
         }
       } catch (e) { s.error = String(e.message).slice(0, 200); }
       changed = true;
