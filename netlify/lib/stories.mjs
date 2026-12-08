@@ -54,45 +54,64 @@ export function pickSlots(scores, n = SLOTS_PER_DAY) {
   return chosen.sort((a, b) => a - b).map((h) => `${String(h).padStart(2, "0")}:${h === LATEST ? "15" : "00"}`);
 }
 
-// ---------- 2) choose the posts ----------
+// ---------- 2) choose the posts: self-learning, aimed at bookings ----------
+// Stories per day (Sun..Sat): more on the busiest DM days (Fri, Sat, Mon), 3–5 always.
+const BASE_COUNT = { 0: 4, 1: 5, 2: 3, 3: 3, 4: 4, 5: 5, 6: 5 };
+export function storiesCount(iso, adj = 0) {
+  const [y, m, d] = iso.split("-").map(Number);
+  return Math.max(3, Math.min(5, BASE_COUNT[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] + adj));
+}
 export function scorePost(m) {
   const i = m.ins || {};
   return (i.reach || 0) + 3 * (i.saved || 0) + 3 * (i.shares || 0) + (i.total_interactions || 0);
 }
-// candidates: [{id, kind:'IMAGE'|'VIDEO', url, thumb, permalink, ts, ins, dressFree:boolean|null}]
-export function pickPosts(cands, { history = [], bad = [], today, n = SLOTS_PER_DAY, rand = Math.random }) {
+// Score each post: how strong it is organically, how it did as a story, how much money its dress makes,
+// plus a small "try me" bonus for posts rarely shown, so the system keeps discovering what works.
+export function rankCandidates(cands, { learn = {}, tags = {}, dressValue = {}, demand = {} } = {}) {
+  const media = learn.media || {};
+  const org = cands.map(scorePost), orgMax = Math.max(1, ...org);
+  const perf = cands.map((c) => { const L = media[c.id]; return L && L.n ? (L.reach + 5 * L.int) / L.n : null; });
+  const perfMax = Math.max(1, ...perf.filter((x) => x != null));
+  const shows = Object.values(media).reduce((s, x) => s + x.n, 0);
+  return cands.map((c, i) => {
+    const dress = tags[c.id] && tags[c.id] !== "none" ? tags[c.id] : null;
+    const o = org[i] / orgMax;
+    const p = perf[i] != null ? perf[i] / perfMax : o;            // not yet shown as a story: assume its organic strength
+    const v = dress ? (dressValue[dress] != null ? dressValue[dress] : 0.5) : 0.4;
+    const q = dress ? (demand[dress] || 0) : 0;
+    const n = (media[c.id] || {}).n || 0;
+    const explore = 0.15 * Math.sqrt(Math.log(shows + 2) / (n + 1));
+    return { ...c, dress, score: 0.3 * o + 0.3 * p + 0.3 * v + 0.1 * q + explore };
+  }).sort((a, b) => b.score - a.score);
+}
+// Rules: same post not within 14 days; same dress max once a day and 3 times a week; no format over 60% of the day.
+export function pickPosts(ranked, { history = [], bad = [], today, n = 5 }) {
   const recent = new Set(history.filter((h) => h.date >= addDays(today, -REPEAT_DAYS)).map((h) => h.mediaId));
-  const badSet = new Set(bad);
-  let pool = cands.filter((c) => !recent.has(c.id) && !badSet.has(c.id));
-  if (pool.length < n) pool = cands.filter((c) => !badSet.has(c.id) && !pool.includes(c)).concat(pool); // small account: allow repeats if needed
-  const ranked = pool.map((c) => ({ c, s: scorePost(c) * (c.dressFree === true ? 1.3 : c.dressFree === false ? 0.6 : 1) }))
-                     .sort((a, b) => b.s - a.s).map((x) => x.c);
-  const out = [], take = (c) => { if (c && !out.includes(c)) out.push(c); };
-  // one "rediscovery": a random post from the lower half
-  const lower = ranked.slice(Math.ceil(ranked.length / 2));
-  const rediscover = lower.length ? lower[Math.floor(rand() * lower.length)] : null;
-  // alternate formats: at most 3 of the same kind
-  for (const c of ranked) {
-    if (out.length >= n - (rediscover ? 1 : 0)) break;
-    if (out.filter((x) => x.kind === c.kind).length >= 3) continue;
-    take(c);
+  const week = {}; history.filter((h) => h.date >= addDays(today, -6) && h.dressId).forEach((h) => { week[h.dressId] = (week[h.dressId] || 0) + 1; });
+  const badSet = new Set(bad), out = [], dressToday = new Set(), maxKind = Math.ceil(n * 0.6);
+  for (const relax of [false, true]) {               // relax = allow an older repeat if the account runs short
+    for (const c of ranked) {
+      if (out.length >= n) break;
+      if (out.includes(c) || badSet.has(c.id) || (!relax && recent.has(c.id))) continue;
+      if (c.dress && (dressToday.has(c.dress) || (week[c.dress] || 0) >= 3)) continue;
+      if (out.filter((x) => x.kind === c.kind).length >= maxKind) continue;
+      out.push(c); if (c.dress) dressToday.add(c.dress);
+    }
   }
-  if (rediscover) {
-    // keep the mix: rediscover a post of the format we have fewer of
-    const vids = out.filter((x) => x.kind === "VIDEO").length, want = vids > out.length - vids ? "IMAGE" : "VIDEO";
-    const same = lower.filter((c) => c.kind === want && !out.includes(c));
-    take(same.length ? same[Math.floor(rand() * same.length)] : rediscover);
-  }
-  for (const c of ranked) {
-    if (out.length >= n) break;
-    if (out.filter((x) => x.kind === c.kind).length >= 3) continue;
-    take(c);
-  }
-  for (const c of ranked) { if (out.length >= n) break; take(c); }
-  // spread: interleave videos and photos over the day
+  for (const c of ranked) { if (out.length >= n) break; if (!out.includes(c) && !badSet.has(c.id)) out.push(c); }
   const v = out.filter((c) => c.kind === "VIDEO"), p = out.filter((c) => c.kind !== "VIDEO"), mixed = [];
   while (v.length || p.length) { if (p.length) mixed.push(p.shift()); if (v.length) mixed.push(v.shift()); }
-  return { chosen: mixed.slice(0, n), backups: ranked.filter((c) => !out.includes(c)).slice(0, 6) };
+  return { chosen: mixed.slice(0, n), backups: ranked.filter((c) => !out.includes(c) && !badSet.has(c.id)).slice(0, 6) };
+}
+// Money per dress from the app (last 180 days): revenue + 40 ₼ per rental, scaled 0..1.
+export function dressValues(records, today) {
+  if (!records) return {};
+  const from = addDays(today, -180), agg = {};
+  (records.bookings || []).filter((b) => b.status !== "cancelled" && b.dateOut >= from)
+    .forEach((b) => { agg[b.dressId] = (agg[b.dressId] || 0) + (parseFloat(b.price) || 0) + 40; });
+  const mx = Math.max(1, ...Object.values(agg)), out = {};
+  for (const d of records.dresses || []) out[d.id] = (agg[d.id] || 0) / mx;
+  return out;
 }
 
 // ---------- data from Instagram ----------
@@ -121,30 +140,20 @@ export async function onlineFollowers() {
     return out;
   } catch { return {}; }
 }
-// Mark candidates whose caption mentions a dress name/code: free on the slot day or not.
-export function markAvailability(cands, records, iso) {
-  if (!records) return cands;
-  const busy = new Set((records.bookings || []).filter((b) => b.status !== "cancelled" && b.dateOut <= addDays(iso, 3) && (b.dateBack || b.dateOut) >= iso).map((b) => b.dressId));
-  const keys = (records.dresses || []).flatMap((d) => [d.name, d.code].filter((x) => x && String(x).length >= 3).map((k) => [String(k).toLowerCase(), d.id]));
-  return cands.map((c) => {
-    const cap = c.caption.toLowerCase(); const hit = keys.find(([k]) => cap.includes(k));
-    return { ...c, dressFree: hit ? !busy.has(hit[1]) : null };
-  });
-}
-
 // ---------- plan, tick, reject ----------
 export async function makePlan(context, { force = false } = {}) {
   const st = botStore(context), today = bakuToday(), key = `stories/plan/${today}`;
   const existing = await st.get(key, { type: "json" });
   if (existing && !force) return existing;
-  const settings = (await st.get("stories/settings", { type: "json" })) || {};
-  const history = (await st.get("stories/history", { type: "json" })) || [];
-  const bad = (await st.get("stories/bad", { type: "json" })) || [];
-  const storyReach = (await st.get("stories/hour-reach", { type: "json" })) || {};
+  const get = async (k, d) => (await st.get(k, { type: "json" })) || d;
+  const [settings, history, bad, storyReach, learn, tags] = await Promise.all([
+    get("stories/settings", {}), get("stories/history", []), get("stories/bad", []),
+    get("stories/hour-reach", {}), get("stories/learn", {}), get("tags", {})]);
   const [online, latest] = await Promise.all([onlineFollowers(), loadLatest(context).catch(() => null)]);
-  const times = pickSlots(scoreHours({ online, storyReach }));
-  const cands = markAvailability(await loadCandidates(today), latest && latest.records, today);
-  const { chosen, backups } = pickPosts(cands, { history, bad, today, rand: seeded(today) });
+  const n = storiesCount(today, settings.countAdj || 0);
+  const times = pickSlots(scoreHours({ online, storyReach }), n);
+  const ranked = rankCandidates(await loadCandidates(today), { learn, tags, dressValue: dressValues(latest && latest.records, today) });
+  const { chosen, backups } = pickPosts(ranked, { history, bad, today, n });
   const plan = {
     date: today, createdAt: new Date().toISOString(), paused: !!settings.paused,
     slots: times.map((time, i) => ({ time, media: slim(chosen[i]) || null, state: chosen[i] ? "planned" : "empty" })),
@@ -154,7 +163,7 @@ export async function makePlan(context, { force = false } = {}) {
   return plan;
 }
 
-function slim(m) { return m && { id: m.id, kind: m.kind, url: m.url, thumb: m.thumb, permalink: m.permalink }; }
+function slim(m) { return m && { id: m.id, kind: m.kind, url: m.url, thumb: m.thumb, permalink: m.permalink, dress: m.dress || null }; }
 
 async function createContainer(m) {
   const p = { media_type: "STORIES" };
@@ -210,7 +219,7 @@ export async function tick(context, now = new Date()) {
           const pub = await graph(`${IG_USER_ID}/media_publish`, { creation_id: s.container }, "POST");
           s.state = "published"; s.storyId = pub.id; s.publishedAt = new Date().toISOString();
           const history = (await st.get("stories/history", { type: "json" })) || [];
-          history.push({ mediaId: s.media.id, date: plan.date, time: s.time, storyId: pub.id });
+          history.push({ mediaId: s.media.id, dressId: s.media.dress || null, date: plan.date, time: s.time, storyId: pub.id });
           await st.setJSON("stories/history", history.slice(-300));
           for (const m of s.msgs || []) await setCaption(m.chat, m.id, `✅ Опубликовано в ${s.time}`);
         } else if (c.status_code === "ERROR" || mins < -45) {
@@ -238,23 +247,57 @@ export async function reject(context, date, i) {
   return "Отклонено";
 }
 
-// Learn: reach of yesterday's stories per hour (stories are readable for 24 h).
+// Learn from yesterday's stories (readable for 24 h): per post, per dress, per hour,
+// and once a week adjust how many stories a day work best (always 3–5).
 export async function learnFromStories(context) {
+  const st = botStore(context), today = bakuToday(), y = addDays(today, -1);
+  const plan = await st.get(`stories/plan/${y}`, { type: "json" });
+  if (plan && !plan.learned) {
+    const hr = (await st.get("stories/hour-reach", { type: "json" })) || {};
+    const learn = (await st.get("stories/learn", { type: "json" })) || { media: {}, dress: {} };
+    const days = (await st.get("stories/days", { type: "json" })) || [];
+    const reaches = [];
+    for (const s of plan.slots.filter((x) => x.state === "published" && x.storyId)) {
+      try {
+        const j = await graph(`${s.storyId}/insights`, { metric: "reach,replies,shares,total_interactions" });
+        const v = Object.fromEntries((j.data || []).map((x) => [x.name, (x.values && x.values[0] && x.values[0].value) || 0]));
+        const reach = v.reach || 0, inter = (v.replies || 0) + (v.shares || 0) + (v.total_interactions || 0);
+        s.result = { reach, inter }; reaches.push(reach);
+        const h = Number(s.time.slice(0, 2));
+        hr[h] = { sum: (hr[h] ? hr[h].sum : 0) + reach, n: (hr[h] ? hr[h].n : 0) + 1 };
+        const add = (bucket, id) => { const L = bucket[id] || { n: 0, reach: 0, int: 0 }; L.n++; L.reach += reach; L.int += inter; bucket[id] = L; };
+        add(learn.media, s.media.id); if (s.media.dress) add(learn.dress, s.media.dress);
+      } catch {}
+    }
+    if (reaches.length) days.push({ date: y, reaches });
+    plan.learned = true;
+    await Promise.all([st.setJSON(`stories/plan/${y}`, plan), st.setJSON("stories/hour-reach", hr),
+      st.setJSON("stories/learn", learn), st.setJSON("stories/days", days.slice(-60))]);
+  }
+  // weekly (Mondays): does the last story of the day still reach people? then keep or add; if not, post fewer
+  const [yy, mm, dd] = today.split("-").map(Number);
+  if (new Date(Date.UTC(yy, mm - 1, dd)).getUTCDay() === 1) {
+    const days = ((await st.get("stories/days", { type: "json" })) || []).filter((d) => d.date >= addDays(today, -7) && d.reaches.length >= 3);
+    if (days.length >= 3) {
+      const ratio = days.reduce((s, d) => s + d.reaches[d.reaches.length - 1] / Math.max(1, d.reaches[0]), 0) / days.length;
+      const settings = (await st.get("stories/settings", { type: "json" })) || {};
+      let adj = settings.countAdj || 0;
+      if (ratio < 0.5) adj = Math.max(-2, adj - 1); else if (ratio > 0.8) adj = Math.min(2, adj + 1);
+      await st.setJSON("stories/settings", { ...settings, countAdj: adj, lastRatio: Number(ratio.toFixed(2)) });
+    }
+  }
+}
+
+// Short summary of yesterday's stories for the morning report.
+export async function yesterdayStories(context) {
   const st = botStore(context), y = addDays(bakuToday(), -1);
   const plan = await st.get(`stories/plan/${y}`, { type: "json" });
-  if (!plan || plan.learned) return;
-  const hr = (await st.get("stories/hour-reach", { type: "json" })) || {};
-  for (const s of plan.slots.filter((x) => x.state === "published" && x.storyId)) {
-    try {
-      const j = await graph(`${s.storyId}/insights`, { metric: "reach" });
-      const reach = j.data && j.data[0] && j.data[0].values[0].value;
-      const h = Number(s.time.slice(0, 2));
-      hr[h] = { sum: (hr[h] ? hr[h].sum : 0) + (reach || 0), n: (hr[h] ? hr[h].n : 0) + 1 };
-    } catch {}
-  }
-  plan.learned = true;
-  await st.setJSON(`stories/plan/${y}`, plan);
-  await st.setJSON("stories/hour-reach", hr);
+  if (!plan) return null;
+  const pub = plan.slots.filter((s) => s.state === "published");
+  const res = pub.filter((s) => s.result);
+  const total = res.reduce((s, x) => s + x.result.reach, 0);
+  const best = res.sort((a, b) => b.result.reach - a.result.reach)[0];
+  return { count: pub.length, reach: total, best: best ? `${best.time} (${best.result.reach})` : null };
 }
 
 export function planText(plan) {

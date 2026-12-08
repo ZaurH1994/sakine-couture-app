@@ -1,12 +1,10 @@
 // Button menu for the Sakiné Telegram bot (reply keyboards with icons, sub-menus, "back").
 // Several people can use the bot (owner + people the owner invites with a one-time code).
 import { randomBytes } from "node:crypto";
-import {
-  botStore, send, bakuToday, addDays, nextWeekday, parseDate, human,
-  loadLatest, todayText, freeText, weekText,
-} from "./telegram.mjs";
+import { botStore, send, tg, bakuToday, addDays, human, loadLatest } from "./telegram.mjs";
 import { graph, IG_USER_ID } from "./meta.mjs";
-import { makePlan, planText } from "./stories.mjs";
+import { makePlan, planText, loadCandidates } from "./stories.mjs";
+import { dmTexts } from "./dm.mjs";
 
 const AD_ACCOUNT = "act_595503193240347";
 const MONTHLY_CAP_USD = 260; // agreed hard limit; ad changes stay disabled until the owner approves the strategy
@@ -15,13 +13,12 @@ const BACK = "⬅️ Главное меню";
 
 const kb = (rows) => ({ reply_markup: { keyboard: rows.map((r) => r.map((text) => ({ text }))), resize_keyboard: true, is_persistent: true } });
 export const MENUS = {
-  main: kb([["📅 Сегодня"], ["📣 Реклама", "📸 Сторис"], ["📊 Статистика", "👗 Платья"], ["💬 Клиентки", "⚙️ Настройки"]]),
+  main: kb([["📣 Реклама", "📸 Сторис"], ["📊 Статистика", "💬 Клиентки"], ["⚙️ Настройки"]]),
   ads: kb([["📈 Состояние рекламы"], ["💰 Бюджет", "⏯ Пауза / Запуск"], ["🎯 Объявления", "💡 Предложения"], ["🗓 Отчёт за неделю"], [BACK]]),
-  stories: kb([["📋 План на сегодня"], ["⏸ Пауза сторис", "▶️ Включить сторис"], ["⏭ Пропустить следующую", "🕘 История"], [BACK]]),
+  stories: kb([["📋 План на сегодня", "📈 Итоги сторис"], ["⏸ Пауза сторис", "▶️ Включить сторис"], ["⏭ Пропустить следующую", "🕘 История"], [BACK]]),
   stats: kb([["💵 Деньги", "📱 Instagram"], ["🔁 Путь клиентки", "🏆 Конкуренты"], [BACK]]),
-  dresses: kb([["🗓 Свободно в субботу", "🗓 Свободно в воскресенье"], ["📆 Свободно на дату"], ["⭐ Лидеры", "💤 Давно не выходили"], [BACK]]),
-  clients: kb([["⏰ Когда пишут", "🔥 Что спрашивают"], [BACK]]),
-  settings: kb([["👥 Кто имеет доступ", "➕ Добавить человека"], [BACK]]),
+  clients: kb([["📥 Новые", "⏳ Без ответа"], ["⚡ Скорость ответа", "⏰ Когда пишут"], ["🔥 Что спрашивают"], [BACK]]),
+  settings: kb([["👥 Кто имеет доступ", "➕ Добавить человека"], ["🏷 Отметить платья в постах"], [BACK]]),
 };
 
 // ---------- people ----------
@@ -127,21 +124,6 @@ function funnel(doc) {
     `Вернулись второй раз: ${repeat} из ${(R.clients || []).length}`,
   ].join("\n");
 }
-function leaders(doc) {
-  const R = doc.records, d = new Map((R.dresses || []).map((x) => [x.id, x])), agg = new Map();
-  (R.bookings || []).filter((b) => b.status !== "cancelled").forEach((b) => {
-    const a = agg.get(b.dressId) || { n: 0, s: 0 }; a.n++; a.s += num(b.price); agg.set(b.dressId, a);
-  });
-  const top = [...agg.entries()].sort((a, b) => b[1].s - a[1].s).slice(0, 8);
-  return ["<b>⭐ Лидеры по выручке</b>", ""].concat(top.map(([id, a]) => `• ${(d.get(id) || {}).name || "?"}: ${a.n} прок., ${a.s} ₼`)).join("\n");
-}
-function idle(doc, iso) {
-  const R = doc.records, last = new Map();
-  (R.bookings || []).filter((b) => b.status !== "cancelled").forEach((b) => { if (!last.has(b.dressId) || b.dateOut > last.get(b.dressId)) last.set(b.dressId, b.dateOut); });
-  const list = (R.dresses || []).filter((x) => x.active !== false).map((x) => ({ x, l: last.get(x.id) || null }))
-    .sort((a, b) => (a.l || "") .localeCompare(b.l || "")).slice(0, 10);
-  return ["<b>💤 Давно не выходили</b>", ""].concat(list.map(({ x, l }) => `• ${x.name}: ${l ? "последний раз " + human(l) : "ни разу"}`)).join("\n");
-}
 async function history(st) {
   const h = ((await st.get("stories/history", { type: "json" })) || []).slice(-10).reverse();
   if (!h.length) return "<b>🕘 История сторис</b>\n\nПока ничего не опубликовано.";
@@ -155,26 +137,76 @@ async function skipNext(context) {
   return `⏭ Сторис в ${s.time} пропущена.`;
 }
 
+async function storyResults(st, context) {
+  const learn = (await st.get("stories/learn", { type: "json" })) || { media: {}, dress: {} };
+  const hr = (await st.get("stories/hour-reach", { type: "json" })) || {};
+  const settings = (await st.get("stories/settings", { type: "json" })) || {};
+  const shown = Object.values(learn.media || {}).reduce((s, x) => s + x.n, 0);
+  if (!shown) return "<b>📈 Итоги сторис</b>\n\nДанных пока нет — итоги появятся на следующий день после первых сторис.";
+  const reach = Object.values(learn.media).reduce((s, x) => s + x.reach, 0);
+  const bestH = Object.entries(hr).map(([h, v]) => [h, v.sum / v.n]).sort((a, b) => b[1] - a[1])[0];
+  const latest = await loadLatest(context).catch(() => null);
+  const names = new Map(((latest && latest.records.dresses) || []).map((d) => [d.id, d.name]));
+  const topDress = Object.entries(learn.dress || {}).map(([id, v]) => [names.get(id) || "?", v.reach / v.n]).sort((a, b) => b[1] - a[1]).slice(0, 3);
+  return [
+    "<b>📈 Итоги сторис</b>", "",
+    `Опубликовано: ${shown} · средний охват: ${Math.round(reach / shown)}`,
+    bestH ? `Лучшее время: ${String(bestH[0]).padStart(2, "0")}:00 (≈${Math.round(bestH[1])})` : null,
+    topDress.length ? `Лучшие платья в сторис: ${topDress.map(([n, r]) => `${n} (≈${Math.round(r)})`).join(", ")}` : null,
+    `Сторис в день сейчас: 3–5 по дням недели${settings.countAdj ? ` (поправка ${settings.countAdj > 0 ? "+" : ""}${settings.countAdj})` : ""}`,
+  ].filter(Boolean).join("\n");
+}
+
+// ---------- dress tagging: which dress is in which post (once per post) ----------
+export async function sendNextTag(context, chatId) {
+  const st = botStore(context);
+  const tags = (await st.get("tags", { type: "json" })) || {};
+  const later = new Set((await st.get(`tags/later/${chatId}`, { type: "json" })) || []);
+  const latest = await loadLatest(context);
+  const dresses = ((latest && latest.records.dresses) || []).filter((d) => d.active !== false);
+  const posts = await loadCandidates(bakuToday());
+  const todo = posts.filter((p) => !tags[p.id] && !later.has(p.id));
+  if (!todo.length) { await send(chatId, `🏷 Все посты отмечены (${Object.keys(tags).length}). Спасибо!`, MENUS.settings); return; }
+  const p = todo[0], rows = [];
+  for (let i = 0; i < dresses.length; i += 2) rows.push(dresses.slice(i, i + 2).map((d) => ({ text: d.name, callback_data: `tag:${p.id}:${d.id}` })));
+  rows.push([{ text: "🚫 Нет платья / несколько", callback_data: `tag:${p.id}:none` }, { text: "⏭ Позже", callback_data: `tag:${p.id}:later` }]);
+  const caption = `🏷 Какое платье в этом посте? (осталось ${todo.length})`;
+  try { await tg("sendPhoto", { chat_id: chatId, photo: p.thumb || p.url, caption, reply_markup: { inline_keyboard: rows } }); }
+  catch { await send(chatId, `${caption}\n${p.permalink}`, { reply_markup: { inline_keyboard: rows } }); }
+}
+export async function handleTag(context, chatId, msgId, data) {
+  const m = /^tag:(\d+):(.+)$/.exec(data || ""); if (!m) return "";
+  const st = botStore(context), [, mediaId, val] = m;
+  if (val === "later") {
+    const later = (await st.get(`tags/later/${chatId}`, { type: "json" })) || [];
+    later.push(mediaId); await st.setJSON(`tags/later/${chatId}`, later.slice(-200));
+    try { await tg("editMessageCaption", { chat_id: chatId, message_id: msgId, caption: "⏭ Позже" }); } catch {}
+  } else {
+    const tags = (await st.get("tags", { type: "json" })) || {};
+    tags[mediaId] = val; await st.setJSON("tags", tags);
+    const latest = await loadLatest(context).catch(() => null);
+    const name = val === "none" ? "без платья" : (((latest && latest.records.dresses) || []).find((d) => d.id === val) || {}).name || "отмечено";
+    try { await tg("editMessageCaption", { chat_id: chatId, message_id: msgId, caption: `✅ ${name}` }); } catch {}
+  }
+  await sendNextTag(context, chatId);
+  return "Сохранено";
+}
+
 // ---------- router ----------
 // returns { text, menu } ; menu = key of MENUS to show
 export async function route(text, context, chatId) {
   const st = botStore(context), t = (text || "").trim(), today = bakuToday();
-  const pending = await st.get(`await/${chatId}`, { type: "json" });
   const data = async () => { const d = await loadLatest(context); if (!d) throw new Error("В облаке пока нет данных приложения."); return d; };
-
-  if (pending && pending.kind === "date" && !/^[⬅📅📣📸📊👗💬⚙]/u.test(t)) {
-    await st.delete(`await/${chatId}`);
-    const iso = parseDate(t, today);
-    return iso ? { text: freeText(await data(), iso), menu: "dresses" } : { text: "Не поняла дату. Пример: 20.12", menu: "dresses" };
-  }
+  const dm = async (f) => {
+    const s = await st.get("dm/stats", { type: "json" });
+    return s ? f(s) : "Данные Директа собираются — загляните через час.";
+  };
   switch (t) {
     case "/start": case "/menu": case BACK: return { text: "Главное меню 👇", menu: "main" };
-    case "📅 Сегодня": return { text: todayText(await data(), today), menu: "main" };
     case "📣 Реклама": return { text: "📣 <b>Реклама</b> — выберите раздел 👇", menu: "ads" };
     case "📸 Сторис": return { text: "📸 <b>Сторис</b> — выберите раздел 👇", menu: "stories" };
     case "📊 Статистика": return { text: "📊 <b>Статистика</b> — выберите раздел 👇", menu: "stats" };
-    case "👗 Платья": return { text: "👗 <b>Платья</b> — выберите раздел 👇", menu: "dresses" };
-    case "💬 Клиентки": return { text: "💬 <b>Клиентки</b> — выберите раздел 👇", menu: "clients" };
+    case "💬 Клиентки": return { text: "💬 <b>Клиентки</b> — данные Директа обновляются каждый час 👇", menu: "clients" };
     case "⚙️ Настройки": return { text: "⚙️ <b>Настройки</b> 👇", menu: "settings" };
 
     case "📈 Состояние рекламы": return { text: await adsStatus(), menu: "ads" };
@@ -183,8 +215,9 @@ export async function route(text, context, chatId) {
     case "💰 Бюджет": case "⏯ Пауза / Запуск": case "💡 Предложения": return { text: ADS_LOCKED, menu: "ads" };
 
     case "📋 План на сегодня": return { text: planText(await makePlan(context)), menu: "stories" };
-    case "⏸ Пауза сторис": await st.setJSON("stories/settings", { paused: true }); return { text: "⏸ Автосторис на паузе.", menu: "stories" };
-    case "▶️ Включить сторис": await st.setJSON("stories/settings", { paused: false }); return { text: "▶️ Автосторис включены.", menu: "stories" };
+    case "📈 Итоги сторис": return { text: await storyResults(st, context), menu: "stories" };
+    case "⏸ Пауза сторис": { const x = (await st.get("stories/settings", { type: "json" })) || {}; await st.setJSON("stories/settings", { ...x, paused: true }); return { text: "⏸ Автосторис на паузе.", menu: "stories" }; }
+    case "▶️ Включить сторис": { const x = (await st.get("stories/settings", { type: "json" })) || {}; await st.setJSON("stories/settings", { ...x, paused: false }); return { text: "▶️ Автосторис включены.", menu: "stories" }; }
     case "⏭ Пропустить следующую": return { text: await skipNext(context), menu: "stories" };
     case "🕘 История": return { text: await history(st), menu: "stories" };
 
@@ -193,14 +226,11 @@ export async function route(text, context, chatId) {
     case "🔁 Путь клиентки": return { text: funnel(await data()), menu: "stats" };
     case "🏆 Конкуренты": return { text: await competitors(), menu: "stats" };
 
-    case "🗓 Свободно в субботу": return { text: freeText(await data(), nextWeekday(today, 6)), menu: "dresses" };
-    case "🗓 Свободно в воскресенье": return { text: freeText(await data(), nextWeekday(today, 0)), menu: "dresses" };
-    case "📆 Свободно на дату": await st.setJSON(`await/${chatId}`, { kind: "date" }); return { text: "Напишите дату, например <b>20.12</b>", menu: "dresses" };
-    case "⭐ Лидеры": return { text: leaders(await data()), menu: "dresses" };
-    case "💤 Давно не выходили": return { text: idle(await data(), today), menu: "dresses" };
-
-    case "⏰ Когда пишут": return { text: "<b>⏰ Когда пишут клиентки</b>\n\nПик: 21:00–23:00, затем 11:00–12:00 и 17:00.\nСамые активные дни: суббота, понедельник, пятница.\n\n<i>По 1 897 сообщениям в Директе.</i>", menu: "clients" };
-    case "🔥 Что спрашивают": return { text: "🔥 Анализ запросов (платья, размеры, даты, бюджет) появится после выгрузки истории Директа и WhatsApp.", menu: "clients" };
+    case "📥 Новые": return { text: await dm(dmTexts.fresh), menu: "clients" };
+    case "⏳ Без ответа": return { text: await dm(dmTexts.waiting), menu: "clients" };
+    case "⚡ Скорость ответа": return { text: await dm(dmTexts.speed), menu: "clients" };
+    case "⏰ Когда пишут": return { text: await dm(dmTexts.when), menu: "clients" };
+    case "🔥 Что спрашивают": return { text: await dm(dmTexts.asks), menu: "clients" };
 
     case "👥 Кто имеет доступ": {
       const p = await getPeople(st);
@@ -211,14 +241,11 @@ export async function route(text, context, chatId) {
       await st.setJSON(`invite/${code}`, { by: String(chatId), until: Date.now() + 30 * 60000 });
       return { text: `Код приглашения: <code>${code}</code>\n\nПусть человек откроет бота, нажмёт Start и отправит этот код. Код действует 30 минут и только один раз.`, menu: "settings" };
     }
+    case "🏷 Отметить платья в постах":
+      await st.delete(`tags/later/${chatId}`);
+      await sendNextTag(context, chatId);
+      return { text: "Нажимайте название платья под фото. Можно остановиться в любой момент.", menu: "settings" };
   }
-  // old text commands still work
-  const low = t.toLowerCase();
-  if (/^\/today\b|^сегодня/.test(low)) return { text: todayText(await data(), today), menu: "main" };
-  if (/^\/week\b|^недел/.test(low)) return { text: weekText(await data(), today), menu: "main" };
-  const m = low.match(/^(?:\/free|свободн\S*)\s*(.*)$/);
-  if (m) { const iso = m[1] ? parseDate(m[1], today) : nextWeekday(today, 6); return { text: iso ? freeText(await data(), iso) : "Не поняла дату.", menu: "dresses" }; }
-  if (/^\/stories\b/.test(low)) return { text: planText(await makePlan(context)), menu: "stories" };
   return { text: "Выберите раздел в меню 👇", menu: "main" };
 }
 
@@ -236,5 +263,3 @@ export async function tryInvite(st, chatId, firstName, text) {
   return true;
 }
 
-// exposed for tests
-export const _screens = { adsStatus, adsWeek, adsList, instagram, competitors, money, funnel, leaders, idle };

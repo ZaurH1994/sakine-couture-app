@@ -2,7 +2,7 @@
 // Only people on the access list get answers; a stranger can only join with a one-time invite code.
 import { json } from "../lib/common.mjs";
 import { botStore, webhookSecret, send, tg } from "../lib/telegram.mjs";
-import { route, MENUS, isAllowed, tryInvite } from "../lib/menu.mjs";
+import { route, MENUS, isAllowed, tryInvite, handleTag } from "../lib/menu.mjs";
 import { reject } from "../lib/stories.mjs";
 
 export default async (req, context) => {
@@ -16,6 +16,7 @@ export default async (req, context) => {
     const q = u.callback_query, chat = q.message && q.message.chat && q.message.chat.id;
     let text = "";
     if (chat && (await isAllowed(st, chat))) {
+      if ((q.data || "").startsWith("tag:")) text = await handleTag(context, chat, q.message.message_id, q.data);
       const m = /^rej:(\d{4}-\d{2}-\d{2}):(\d+)$/.exec(q.data || "");
       if (m) {
         text = await reject(context, m[1], Number(m[2]));

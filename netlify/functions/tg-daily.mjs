@@ -1,13 +1,62 @@
-// Daily morning summary to the owner in Telegram.
-// Netlify runs scheduled functions only on the published (production) site.
-// "0 5 * * *" = 05:00 UTC = 09:00 Baku.
-import { botStore, send, bakuToday, loadLatest, todayText, getPeople } from "../lib/telegram.mjs";
+// Morning business report at 05:00 UTC = 09:00 Baku, to everyone with access.
+// Also learns from yesterday's stories and makes today's story plan (one message instead of two).
+import { botStore, send, bakuToday, addDays, getPeople } from "../lib/telegram.mjs";
+import { graph, IG_USER_ID } from "../lib/meta.mjs";
+import { learnFromStories, makePlan, yesterdayStories, loadCandidates } from "../lib/stories.mjs";
+
+const AD_ACCOUNT = "act_595503193240347";
+const MSG = "onsite_conversion.messaging_conversation_started_7d";
+const num = (x) => parseFloat(x) || 0;
+const bakuMidnight = (iso) => Math.floor(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10), -4) / 1000);
+
+export async function morningReport(context) {
+  const st = botStore(context), today = bakuToday(), y = addDays(today, -1), L = ["☀️ <b>Утренний отчёт</b>", ""];
+  try { await learnFromStories(context); } catch {}
+  try {
+    const j = await graph(`${IG_USER_ID}/insights`, { metric: "reach,profile_views,accounts_engaged", metric_type: "total_value", period: "day", since: bakuMidnight(y), until: bakuMidnight(today) });
+    const v = Object.fromEntries((j.data || []).map((m) => [m.name, (m.total_value || {}).value || 0]));
+    let fol = "";
+    try {
+      const f = await graph(`${IG_USER_ID}/insights`, { metric: "follower_count", period: "day", since: bakuMidnight(y), until: bakuMidnight(today) });
+      const val = f.data && f.data[0] && f.data[0].values && f.data[0].values.slice(-1)[0];
+      if (val) fol = ` · новых подписчиков ${val.value}`;
+    } catch {}
+    L.push(`📱 <b>Instagram вчера:</b> охват ${v.reach}, заходы в профиль ${v.profile_views}${fol}`);
+  } catch { L.push("📱 Instagram: нет данных"); }
+  try {
+    const s = await st.get("dm/stats", { type: "json" });
+    if (s) {
+      const sp = s.medianReplyMin == null ? "—" : s.medianReplyMin < 60 ? `${Math.round(s.medianReplyMin)} мин` : `${(s.medianReplyMin / 60).toFixed(1)} ч`;
+      L.push(`💬 <b>Директ:</b> новых за 7 дней ${s.newWeek}, ждут ответа ${s.unanswered}${s.unanswered ? " ⚠️" : ""}, обычный ответ через ${sp}`);
+    }
+  } catch {}
+  try {
+    const ys = await yesterdayStories(context);
+    if (ys && ys.count) L.push(`📸 <b>Сторис вчера:</b> ${ys.count}, охват ${ys.reach}${ys.best ? `, лучшая в ${ys.best}` : ""}`);
+  } catch {}
+  try {
+    const a = await graph(`${AD_ACCOUNT}/insights`, { fields: "spend,actions", date_preset: "yesterday" });
+    const r = (a.data && a.data[0]) || {};
+    const conv = num(((r.actions || []).find((x) => x.action_type === MSG) || {}).value);
+    L.push(num(r.spend) ? `📣 <b>Реклама вчера:</b> $${num(r.spend).toFixed(2)}, переписок ${conv}${conv ? `, $${(num(r.spend) / conv).toFixed(2)} за переписку` : ""}` : "📣 Реклама вчера не работала");
+  } catch {}
+  try {
+    const plan = await makePlan(context);
+    const t = plan.slots.filter((s) => s.media).map((s) => s.time);
+    L.push("", `📋 <b>Сторис сегодня:</b> ${t.length}${t.length ? " — " + t.join(" · ") : ""}${plan.paused ? " (пауза)" : ""}`);
+  } catch (e) { L.push("", "⚠️ План сторис не составлен: " + String(e.message).slice(0, 120)); }
+  try {
+    const tags = (await st.get("tags", { type: "json" })) || {};
+    const left = (await loadCandidates(today)).filter((p) => !tags[p.id]).length;
+    if (left) L.push(`🏷 Постов без отметки платья: ${left} — ⚙️ Настройки → 🏷 Отметить платья`);
+  } catch {}
+  return L.join("\n");
+}
 
 export default async (req, context) => {
   const people = await getPeople(botStore(context));
   if (!people.length) return new Response("no owner yet");
-  const doc = await loadLatest(context);
-  const text = doc ? "Доброе утро! ☀️\n\n" + todayText(doc, bakuToday()) : "Доброе утро! В облаке пока нет данных приложения.";
+  const text = await morningReport(context);
   for (const p of people) { try { await send(p.chat_id, text); } catch {} }
   return new Response("sent");
 };
