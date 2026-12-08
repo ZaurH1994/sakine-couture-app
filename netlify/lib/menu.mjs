@@ -89,16 +89,39 @@ async function instagram() {
     lastIso ? `Последний пост: ${human(lastIso)}` : null,
   ].filter(Boolean).join("\n");
 }
-async function competitors() {
+// Competitive landscape: followers + weekly growth, posting pace, reels share, engagement, best recent post.
+async function competitors(context) {
+  const st = botStore(context), today = bakuToday(), since = addDays(today, -30);
+  const fields = "followers_count,media.limit(30){timestamp,like_count,comments_count,media_product_type,permalink}";
+  const summarize = (u, b) => {
+    const posts = ((b.media && b.media.data) || []).filter((m) => m.timestamp.slice(0, 10) >= since);
+    const inter = posts.map((m) => (m.like_count || 0) + (m.comments_count || 0));
+    const best = posts.length ? posts[inter.indexOf(Math.max(...inter))] : null;
+    const last = b.media && b.media.data && b.media.data[0] && b.media.data[0].timestamp.slice(0, 10);
+    return { u, f: b.followers_count, perWeek: posts.length / 30 * 7, reels: posts.length ? posts.filter((m) => m.media_product_type === "REELS").length / posts.length : 0,
+      eng: posts.length && b.followers_count ? inter.reduce((a, x) => a + x, 0) / posts.length / b.followers_count * 100 : 0, best, last };
+  };
   const rows = await Promise.all(COMPETITORS.map(async (u) => {
-    try {
-      const j = await graph(IG_USER_ID, { fields: `business_discovery.username(${u}){followers_count,media.limit(1){timestamp}}` });
-      const b = j.business_discovery; const t = b.media && b.media.data[0] && b.media.data[0].timestamp.slice(0, 10);
-      return { u, f: b.followers_count, t };
-    } catch { return { u, f: null, t: null }; }
+    try { const j = await graph(IG_USER_ID, { fields: `business_discovery.username(${u}){${fields}}` }); return summarize(u, j.business_discovery); }
+    catch { return { u, f: null }; }
   }));
-  return ["<b>🏆 Конкуренты</b>", ""].concat(rows.sort((a, b) => (b.f || 0) - (a.f || 0))
-    .map((r) => `• @${r.u}: ${r.f ? r.f.toLocaleString("ru-RU") : "—"}${r.t ? ` · пост ${human(r.t)}` : ""}`)).join("\n");
+  try { const own = await graph(IG_USER_ID, { fields }); rows.push({ ...summarize("sakine_couture", own), own: true }); } catch {}
+  // weekly growth from stored snapshots (one per day, kept 60 days)
+  const hist = (await st.get("comp/hist", { type: "json" })) || {};
+  hist[today] = Object.fromEntries(rows.filter((r) => r.f).map((r) => [r.u, r.f]));
+  for (const d of Object.keys(hist)) if (d < addDays(today, -60)) delete hist[d];
+  await st.setJSON("comp/hist", hist);
+  const weekAgo = Object.keys(hist).filter((d) => d <= addDays(today, -7)).sort().pop();
+  const grow = (r) => { const old = weekAgo && hist[weekAgo][r.u]; if (!old) return ""; const d = r.f - old; return ` (${d >= 0 ? "+" : ""}${d} за нед.)`; };
+  const fmt = (n) => (n || 0).toLocaleString("ru-RU");
+  const block = (r) => r.f == null ? `• @${r.u}: нет данных` : [
+    `${r.own ? "⭐" : "•"} <b>@${r.u}</b>: ${fmt(r.f)}${grow(r)}`,
+    `   📅 ${r.perWeek.toFixed(1)} поста/нед · 🎬 ${Math.round(r.reels * 100)}% рилс · 💬 ${r.eng.toFixed(1)}% вовлеч.`,
+    r.best ? `   🏆 лучший за 30 дн: <a href="${r.best.permalink}">${human(r.best.timestamp.slice(0, 10))}</a>` : `   последний пост: ${r.last ? human(r.last) : "—"}`,
+  ].join("\n");
+  const comp = rows.filter((r) => !r.own).sort((a, b) => (b.f || 0) - (a.f || 0)), own = rows.find((r) => r.own);
+  return ["<b>🏆 Конкуренты (последние 30 дней)</b>", ""].concat(comp.map(block), own ? ["", block(own)] : [],
+    ["", "<i>Вовлечённость = (лайки + комментарии) на пост ÷ подписчики. Рост — с прошлой недели (появится через 7 дней).</i>"]).join("\n");
 }
 function money(doc, iso) {
   const R = doc.records, m = iso.slice(0, 7), prev = addDays(m + "-01", -1).slice(0, 7);
@@ -112,16 +135,25 @@ function money(doc, iso) {
     sum(m) === 0 ? "\n⚠️ Оплат за этот месяц в приложении нет — внесите их, иначе прибыль не посчитать." : null,
   ].filter(Boolean).join("\n");
 }
-function funnel(doc) {
-  const R = doc.records, f = R.fittings || [], b = (R.bookings || []).filter((x) => x.status !== "cancelled");
-  const came = f.filter((x) => x.status === "came").length, noshow = f.filter((x) => x.status === "noshow").length;
-  const per = new Map(); b.forEach((x) => per.set(x.clientId, (per.get(x.clientId) || 0) + 1));
+function funnel(doc, today) {
+  const R = doc.records;
+  const allF = R.fittings || [], allB = (R.bookings || []).filter((x) => x.status !== "cancelled");
+  const first = [...allF.map((x) => x.date), ...allB.map((x) => x.dateOut)].filter(Boolean).sort()[0];
+  const row = (label, from) => {
+    const f = allF.filter((x) => !from || x.date >= from), b = allB.filter((x) => !from || x.dateOut >= from);
+    const came = f.filter((x) => x.status === "came").length, noshow = f.filter((x) => x.status === "noshow").length;
+    const rev = b.reduce((s, x) => s + (parseFloat(x.price) || 0), 0);
+    return `<b>${label}</b>\nПримерок ${f.length} (пришли ${came}, не пришли ${noshow}) · броней ${b.length} · ${rev} ₼`;
+  };
+  const per = new Map(); allB.forEach((x) => per.set(x.clientId, (per.get(x.clientId) || 0) + 1));
   const repeat = [...per.values()].filter((n) => n > 1).length;
   return [
     "<b>🔁 Путь клиентки</b>", "",
-    `Примерок: ${f.length} · пришли ${came} · не пришли ${noshow}`,
-    `Броней: ${b.length}`,
+    row("Этот месяц", today.slice(0, 7) + "-01"), "",
+    row("Последние 30 дней", addDays(today, -29)), "",
+    row(`Всё время${first ? " (с " + human(first) + ")" : ""}`, null), "",
     `Вернулись второй раз: ${repeat} из ${(R.clients || []).length}`,
+    "<i>По данным приложения (по дате примерки и выдачи).</i>",
   ].join("\n");
 }
 async function history(st) {
@@ -257,8 +289,8 @@ export async function route(text, context, chatId) {
 
     case "💵 Деньги": return { text: money(await data(), today), menu: "stats" };
     case "📱 Instagram": return { text: await instagram(), menu: "stats" };
-    case "🔁 Путь клиентки": return { text: funnel(await data()), menu: "stats" };
-    case "🏆 Конкуренты": return { text: await competitors(), menu: "stats" };
+    case "🔁 Путь клиентки": return { text: funnel(await data(), today), menu: "stats" };
+    case "🏆 Конкуренты": return { text: await competitors(context), menu: "stats" };
 
     case "📥 Новые": return { text: await dm(dmTexts.fresh), menu: "clients" };
     case "⏳ Без ответа": return { text: await dm(dmTexts.waiting), menu: "clients" };
