@@ -2,7 +2,7 @@
 // Plan once a day (5 slots), preview in Telegram 15 min before each slot with a Reject button,
 // publish automatically unless rejected.
 import { graph, IG_USER_ID } from "./meta.mjs";
-import { botStore, send, tg, bakuToday, addDays } from "./telegram.mjs";
+import { botStore, send, tg, bakuToday, addDays, getPeople } from "./telegram.mjs";
 import { loadLatest } from "./telegram.mjs";
 
 export const SLOTS_PER_DAY = 5;
@@ -180,9 +180,9 @@ async function setCaption(chat, msgId, text) {
 
 export async function tick(context, now = new Date()) {
   const st = botStore(context), today = bakuToday(now), key = `stories/plan/${today}`;
-  const owner = await st.get("owner", { type: "json" });
+  const people = await getPeople(st);
   const settings = (await st.get("stories/settings", { type: "json" })) || {};
-  if (!owner || settings.paused) return "paused or no owner";
+  if (!people.length || settings.paused) return "paused or no owner";
   let plan = await st.get(key, { type: "json" });
   if (!plan) plan = await makePlan(context);
   let changed = false;
@@ -201,7 +201,7 @@ export async function tick(context, now = new Date()) {
           else s.media = slim(next);
         }
       }
-      if (s.state === "notified") s.msg = await preview(owner.chat_id, s, plan.date, i);
+      if (s.state === "notified") { s.msgs = []; for (const p of people) { try { s.msgs.push({ chat: p.chat_id, id: await preview(p.chat_id, s, plan.date, i) }); } catch {} } }
       changed = true;
     } else if (s.state === "notified" && mins <= 0) {
       try {
@@ -212,12 +212,12 @@ export async function tick(context, now = new Date()) {
           const history = (await st.get("stories/history", { type: "json" })) || [];
           history.push({ mediaId: s.media.id, date: plan.date, time: s.time, storyId: pub.id });
           await st.setJSON("stories/history", history.slice(-300));
-          await setCaption(owner.chat_id, s.msg, `✅ Опубликовано в ${s.time}`);
+          for (const m of s.msgs || []) await setCaption(m.chat, m.id, `✅ Опубликовано в ${s.time}`);
         } else if (c.status_code === "ERROR" || mins < -45) {
           s.state = "failed"; s.error = c.status_code;
           const bad = (await st.get("stories/bad", { type: "json" })) || [];
           bad.push(s.media.id); await st.setJSON("stories/bad", [...new Set(bad)]);
-          await setCaption(owner.chat_id, s.msg, `⚠️ Сторис в ${s.time} не опубликована (Instagram не принял файл).`);
+          for (const m of s.msgs || []) await setCaption(m.chat, m.id, `⚠️ Сторис в ${s.time} не опубликована (Instagram не принял файл).`);
         }
       } catch (e) { s.error = String(e.message).slice(0, 200); }
       changed = true;

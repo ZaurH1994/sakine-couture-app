@@ -160,3 +160,12 @@ export function parseDate(s, today) {
   }
   return null;
 }
+
+// Everyone who may use the bot: the paired owner + people invited with a one-time code.
+export async function getPeople(st) {
+  let people = (await st.get("people", { type: "json" })) || [];
+  const owner = await st.get("owner", { type: "json" });
+  if (owner && !people.some((p) => String(p.chat_id) === String(owner.chat_id)))
+    people = [{ chat_id: String(owner.chat_id), name: owner.first_name || "Владелец", role: "owner" }, ...people];
+  return people;
+}
