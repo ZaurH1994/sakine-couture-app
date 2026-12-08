@@ -4,6 +4,7 @@
 import { graph, IG_USER_ID, PAGE_ID } from "./meta.mjs";
 import { AD_ACCOUNT, log, saveSettings, getSettings, monthSpend, plannedDaily, isBlockedCreate } from "./ads.mjs";
 import { bakuToday } from "./telegram.mjs";
+import { zernioOn, zernioCreateAd } from "./zernio.mjs";
 import { loadCandidates, scorePost, demandMap } from "./stories.mjs";
 
 const BAKU_REGION = "146"; // Meta location key used by the account's earlier Baku campaigns
@@ -16,6 +17,8 @@ const TARGETING = {
 const J = (o) => JSON.stringify(o);
 
 async function createAd(adsetId, post) {
+  // until Meta verification: through Zernio (its approved app); the ad comes back paused and is switched on by the manager
+  if (zernioOn()) { const id = await zernioCreateAd(adsetId, post); await graph(id, { status: "ACTIVE" }, "POST"); return id; }
   const cr = await graph(`${AD_ACCOUNT}/adcreatives`, {
     name: `Sakine · ${post.name || post.id}`,
     object_id: PAGE_ID, instagram_user_id: IG_USER_ID, source_instagram_media_id: post.id,
