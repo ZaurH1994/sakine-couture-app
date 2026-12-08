@@ -128,6 +128,15 @@ export async function manage(context, creator, { dry = false } = {}) {
     changes.push(manual ? "Кампания на паузе (владелец)" : blocked(today) ? "Кампания на сезонной паузе" : `Месячный лимит $${S.monthlyCap} исчерпан — пауза до 1-го числа`);
   }
 
+  // Meta-enforced cap = what this campaign has spent in total + what is left this month
+  if (!dry && creator.setSpendCap) {
+    try {
+      const cl = await graph(`${S.campaignId}/insights`, { fields: "spend", date_preset: "maximum" });
+      const life = num(cl.data && cl.data[0] && cl.data[0].spend);
+      await creator.setSpendCap(S.campaignId, life + Math.max(0, S.monthlyCap - spent));
+    } catch (e) { changes.push("⚠️ лимит в Meta не обновлён: " + String(e.message).slice(0, 80)); }
+  }
+
   // 2) budget for today
   const daily = shouldRun ? plannedDaily(S.monthlyCap, spent, today, blocked) : 0;
   const testOn = !!S.testAdsetId && (S.tests || []).some((t) => t.status === "testing");
@@ -164,7 +173,7 @@ export async function manage(context, creator, { dry = false } = {}) {
     if (!dry) await creator.setStatus(t.adId, "PAUSED");
     if (cpc <= med * 1.1 && r.conv >= 2) {
       t.status = "won";
-      if (!dry) { const id = await creator.createAd(S.adsetId, { id: t.post, name: t.name }); active.add(id); (S.adPosts = S.adPosts || {})[id] = t.post; }
+      if (!dry) { try { const id = await creator.createAd(S.adsetId, { id: t.post, name: t.name }); active.add(id); (S.adPosts = S.adPosts || {})[id] = t.post; } catch (e) { changes.push("⚠️ " + String(e.message).slice(0, 80)); } }
       changes.push(`Тест «${t.name}» выиграл ($${cpc.toFixed(2)}) — добавлен в основную рекламу`);
     } else { t.status = "lost"; changes.push(`Тест «${t.name}» не лучше текущих — остановлен`); }
   }
@@ -179,7 +188,10 @@ export async function manage(context, creator, { dry = false } = {}) {
   const fresh = posts.filter((p) => !used.has(p.id)).sort((a, b) => rank(b) - rank(a));
   while (active.size < MAX_ACTIVE && fresh.length && shouldRun) {
     const p = fresh.shift();
-    if (!dry) { const id = await creator.createAd(S.adsetId, { id: p.id, name: `Пост ${p.ts.slice(0, 10)}` }); active.add(id); (S.adPosts = S.adPosts || {})[id] = p.id; }
+    if (!dry) {
+      try { const id = await creator.createAd(S.adsetId, { id: p.id, name: `Пост ${p.ts.slice(0, 10)}` }); active.add(id); (S.adPosts = S.adPosts || {})[id] = p.id; }
+      catch (e) { S.retired = [...(S.retired || []), p.id]; continue; } // not allowed as an ad (e.g. music rights): skip for good
+    }
     changes.push(`Добавлено объявление: пост от ${human(p.ts.slice(0, 10))}`);
   }
   const requests = (await st.get("ads/requests", { type: "json" })) || [];
@@ -188,7 +200,10 @@ export async function manage(context, creator, { dry = false } = {}) {
   if (toTest.length && shouldRun && S.testAdsetId) {
     for (const post of toTest) {
       const name = `Тест ${post.slice(-4)}`;
-      if (!dry) { const adId = await creator.createAd(S.testAdsetId, { id: post, name }); (S.tests = S.tests || []).push({ post, adId, name, started: today, status: "testing" }); }
+      if (!dry) {
+        try { const adId = await creator.createAd(S.testAdsetId, { id: post, name }); (S.tests = S.tests || []).push({ post, adId, name, started: today, status: "testing" }); }
+        catch (e) { (S.tests = S.tests || []).push({ post, name, started: today, status: "lost", note: "не допущен Meta" }); continue; }
+      }
       changes.push(`Начат тест поста (${requests.some((r) => r.post === post) ? "по просьбе" : "новый пост"})`);
     }
     if (!dry) await st.setJSON("ads/requests", requests.filter((r) => !toTest.includes(r.post)));
