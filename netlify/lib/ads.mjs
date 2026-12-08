@@ -187,7 +187,9 @@ export async function manage(context, creator, { dry = false } = {}) {
   const orgMax = Math.max(1, ...posts.map(scorePost));
   const rank = (p) => 0.6 * (demand[p.id] || 0) + 0.4 * scorePost(p) / orgMax;
   const fresh = posts.filter((p) => !used.has(p.id)).sort((a, b) => rank(b) - rank(a));
-  while (active.size < MAX_ACTIVE && fresh.length && shouldRun) {
+  let created = 0; // at most 2 new ads per run, so a run always finishes within Netlify's time limit
+  while (active.size < MAX_ACTIVE && fresh.length && shouldRun && created < 2) {
+    created++;
     const p = fresh.shift();
     if (!dry) {
       try { const id = await creator.createAd(S.adsetId, { id: p.id, name: `Пост ${p.ts.slice(0, 10)}` }); active.add(id); (S.adPosts = S.adPosts || {})[id] = p.id; }
