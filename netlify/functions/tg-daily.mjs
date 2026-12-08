@@ -31,8 +31,9 @@ export async function morningReport(context) {
     }
   } catch {}
   try {
-    const ys = await yesterdayStories(context);
-    if (ys && ys.count) L.push(`📸 <b>Сторис вчера:</b> ${ys.count}, охват ${ys.reach}${ys.best ? `, лучшая в ${ys.best}` : ""}`);
+    const rv = await st.get("stories/review", { type: "json" });
+    if (rv && rv.date === y) L.push("", rv.text, "");
+    else { const ys = await yesterdayStories(context); if (ys && ys.count) L.push(`📸 <b>Сторис вчера:</b> ${ys.count}, охват ${ys.reach}${ys.best ? `, лучшая в ${ys.best}` : ""}`); }
   } catch {}
   try {
     const a = await graph(`${AD_ACCOUNT}/insights`, { fields: "spend,actions", date_preset: "yesterday" });

@@ -43,7 +43,7 @@ export async function syncDMs(context) {
           const code = shortcode(share);
           if (code && byCode.has(code)) o.p = byCode.get(code);
           const sid = m.story && m.story.reply_to && m.story.reply_to.id;
-          if (sid && storyMap.has(sid)) o.p = storyMap.get(sid);
+          if (sid && storyMap.has(sid)) { o.p = storyMap.get(sid); o.s = sid; }   // a reply to one of our stories
           const img = m.attachments && m.attachments.data && m.attachments.data[0] && m.attachments.data[0].image_data && m.attachments.data[0].image_data.url;
           if (img) {
             o.img = hkey(c.id + m.created_time);
@@ -104,7 +104,7 @@ const CATS = [
 export function computeStats(cache, now = new Date(), vision = {}) {
   const today = bakuToday(now), d7 = addDays(today, -6), d30 = addDays(today, -29), d60 = addDays(today, -59);
   let newToday = 0, newWeek = 0;
-  const unanswered = [], speeds = [], hours = {}, wdays = {}, cats = {}, asked = {}, wdh = {};
+  const unanswered = [], speeds = [], hours = {}, wdays = {}, cats = {}, asked = {}, wdh = {}, starts = [], storyReplies = {};
   const WD = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
   for (const c of Object.values(cache)) {
     const m = c.m; if (!m.length) continue;
@@ -115,6 +115,10 @@ export function computeStats(cache, now = new Date(), vision = {}) {
     if (!last.biz && waitMin > 60 && waitMin < 7 * 1440) unanswered.push({ min: waitMin, who: c.who || null, x: (last.x || (last.img ? "📷 фото" : last.p ? "↪️ пост" : "…")).slice(0, 60) });
     for (let i = 0; i < m.length; i++) {
       const x = m[i]; if (x.biz) continue;
+      // a conversation START = the client's first message, or her first after 3 days of silence (used to measure stories)
+      const prev = m[i - 1];
+      if (day(x.t) >= d60 && (!prev || new Date(x.t) - new Date(prev.t) > 72 * 3600000)) starts.push(Math.round(new Date(x.t).getTime() / 60000));
+      if (x.s) storyReplies[x.s] = (storyReplies[x.s] || 0) + 1;
       const d = day(x.t);
       const post = x.p || (x.img && vision[x.img] && vision[x.img] !== "none" ? vision[x.img] : null);
       if (post && d >= d30) asked[post] = (asked[post] || 0) + 1;
@@ -135,7 +139,7 @@ export function computeStats(cache, now = new Date(), vision = {}) {
     unanswered: unanswered.length, oldestWaitMin: unanswered.length ? Math.max(...unanswered.map((u) => u.min)) : 0,
     waitingList: unanswered.sort((a, b) => b.min - a.min).slice(0, 10),
     medianReplyMin: speeds.length ? speeds[Math.floor(speeds.length / 2)] : null, replies: speeds.length,
-    hours, wdays, cats, asked, wdh,
+    hours, wdays, cats, asked, wdh, starts: starts.sort((a, b) => a - b), storyReplies,
   };
 }
 
