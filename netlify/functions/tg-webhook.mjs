@@ -2,9 +2,10 @@
 // Only people on the access list get answers; a stranger can only join with a one-time invite code.
 import { json } from "../lib/common.mjs";
 import { botStore, webhookSecret, send, tg } from "../lib/telegram.mjs";
-import { route, MENUS, isAllowed, tryInvite, handleTag, capAnswer, promoteAnswer, adPauseAnswer } from "../lib/menu.mjs";
+import { route, MENUS, isAllowed, tryInvite, handleTag, capAnswer, adPauseAnswer } from "../lib/menu.mjs";
 import { seasonAnswer } from "../lib/ads.mjs";
 import { reject } from "../lib/stories.mjs";
+import { ownerCallback } from "../lib/slots.mjs";
 
 export default async (req, context) => {
   if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
@@ -21,7 +22,7 @@ export default async (req, context) => {
       if (d.startsWith("tag:")) text = await handleTag(context, chat, q.message.message_id, d);
       if (d.startsWith("adpause:")) text = await adPauseAnswer(context, chat, q.message.message_id, d);
       if (d.startsWith("cap:")) text = await capAnswer(context, d);
-      if (d.startsWith("promote:")) text = await promoteAnswer(context, chat, q.message.message_id, d);
+      if (/^(pk|du|pm|pr|pc|oe):/.test(d)) text = await ownerCallback(context, chat, q.message.message_id, d);
       if (d.startsWith("season:")) {
         text = await seasonAnswer(context, d);
         try { await tg("editMessageReplyMarkup", { chat_id: chat, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }); } catch {}

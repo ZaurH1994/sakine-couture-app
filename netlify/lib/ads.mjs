@@ -7,12 +7,12 @@
 // - seasonal stop/resume (Ramadan, Məhərrəmlik) only on the owner's choice in Telegram.
 import { graph, IG_USER_ID, PAGE_ID } from "./meta.mjs";
 import { botStore, bakuToday, addDays, getPeople, send, tg, human } from "./telegram.mjs";
-import { loadCandidates, scorePost, demandMap } from "./stories.mjs";
+import { manageSlots, slotsText } from "./slots.mjs";
 
 export const AD_ACCOUNT = "act_595503193240347";
 export const MSG = "onsite_conversion.messaging_conversation_started_7d";
 export const DEFAULT_CAP = 260;
-const MAX_ACTIVE = 4, TEST_SHARE = 0.15, TEST_DAYS = 5, MIN_DAILY = 3;
+const MIN_DAILY = 3, SPLIT_MIN = 5;   // two ad sets need at least $5/day together (Meta minimum per ad set)
 // Spend weights by weekday (Sun..Sat), from when clients write most (Fri, Sat, Mon).
 const WEIGHT = { 0: 1.0, 1: 1.25, 2: 0.85, 3: 0.85, 4: 1.0, 5: 1.25, 6: 1.25 };
 const num = (x) => parseFloat(x) || 0;
@@ -185,7 +185,7 @@ export async function audienceReview(st, S, creator, today, { dry = false } = {}
   if (S.audChangedOn && S.audChangedOn > addDays(today, -wait)) return null;
   const since = [addDays(today, -30), S.audChangedOn || ""].sort().pop();      // only results of the current audience
   const range = JSON.stringify({ since, until: addDays(today, -1) });
-  const q = (breakdowns) => graph(`${S.adsetId}/insights`, { fields: "spend,actions", time_range: range, breakdowns, limit: 50 }).then((j) => j.data || []);
+  const q = (breakdowns) => graph(`${S.campaignId}/insights`, { fields: "spend,actions", time_range: range, breakdowns, limit: 50 }).then((j) => j.data || []);
   const [ageRows, placeRows, ad] = await Promise.all([q("age"), q("publisher_platform,platform_position"), graph(S.adsetId, { fields: "targeting" })]);
   const ages = ageRows.map((r) => ({ age: r.age, spend: num(r.spend), conv: conv(r) }));
   const places = placeRows.map((r) => ({ pos: r.platform_position, spend: num(r.spend), conv: conv(r) }));
@@ -194,6 +194,7 @@ export async function audienceReview(st, S, creator, today, { dry = false } = {}
   const d = tot.c >= 20 ? audienceDecision(ad.targeting || {}, ages, places, tot.s / tot.c, S, today) : null;
   if (d && !dry) {
     await creator.setTargeting(S.adsetId, d.targeting);
+    if (S.adset2Id) { const t2 = await graph(S.adset2Id, { fields: "targeting" }); await creator.setTargeting(S.adset2Id, { ...t2.targeting, age_range: d.targeting.age_range, instagram_positions: d.targeting.instagram_positions }); }
     patch.audChangedOn = today;
     const off = { ...(S.placesOff || {}) };
     if (d.kind === "place-off") off[d.place] = today;
@@ -253,115 +254,33 @@ export async function manage(context, creator, { dry = false } = {}) {
     daily = Math.floor(Math.min(daily, today === monthEnd(today) ? left : left / 2) * 100) / 100;  // at most half of what is left (except the last day)
     if (daily < MIN_DAILY) daily = left >= MIN_DAILY ? MIN_DAILY : 0;
   }
-  // tests run inside the main ad set when there is no separate test ad set
-  const testOn = !!S.testAdsetId && S.testAdsetId !== S.adsetId && (S.tests || []).some((t) => t.status === "testing");
-  const mainBudget = Math.max(MIN_DAILY, Math.round(daily * (testOn ? 1 - TEST_SHARE : 1) * 100) / 100);
-  if (shouldRun && daily > 0) {
-    if (!dry) await creator.setDailyBudget(S.adsetId, mainBudget);
-    if (testOn && !dry) await creator.setDailyBudget(S.testAdsetId, Math.max(1, Math.round(daily * TEST_SHARE * 100) / 100));
-  }
+  // 3) the two ad places: owner's chosen posts, or the proven post + a challenger (see slots.mjs)
+  try { changes.push(...(await manageSlots(context, S, creator, { today, shouldRun, avg: L.cpc || 1.5, dry }))); }
+  catch (e) { changes.push("⚠️ объявления не проверены: " + String(e.message).slice(0, 100)); }
 
-  // 3) judge ads over the last 7 days: keep winners, pause clear losers
-  const perf = await adsPerformance(S.campaignId, addDays(today, -7), addDays(today, -1));
-  const main = perf.filter((p) => p.adset === S.adsetId);
-  const cpcs = main.filter((p) => p.conv >= 3).map((p) => p.spend / p.conv);
-  const med = median(cpcs) || 1.0;
-  const active = new Set(S.activeAds || []);
-  try {
-    const live = await graph(`${S.adsetId}/ads`, { fields: "id,name,status,creative{effective_instagram_media_id}", limit: 100 });
-    for (const a of live.data || []) {
-      if (a.status === "ACTIVE" && !active.has(a.id)) {
-        active.add(a.id);
-        const mid = a.creative && a.creative.effective_instagram_media_id;
-        if (mid) (S.adPosts = S.adPosts || {})[a.id] = mid;
-        changes.push(`Подключено объявление «${a.name}»`);
-      }
-      if (a.status !== "ACTIVE") active.delete(a.id);
-    }
-  } catch {}
-  for (const p of main) {
-    if (!active.has(p.id)) continue;
-    const cpc = p.conv ? p.spend / p.conv : Infinity;
-    const loser = p.spend >= 10 && (p.conv === 0 || cpc > Math.max(2, 1.8 * med));
-    const tired = p.freq > 3.5 && cpc > 1.5 * med && p.spend >= 10;
-    if (loser || tired) {
-      if (!dry) await creator.setStatus(p.id, "PAUSED");
-      active.delete(p.id);
-      S.retired = [...(S.retired || []), (S.adPosts || {})[p.id] || p.name];
-      changes.push(`Остановлено «${p.name}»: ${p.conv ? "$" + cpc.toFixed(2) + " за переписку" : "нет переписок"} при $${p.spend.toFixed(2)}`);
+  // budget: one ad set gets all of it; two ad sets (after verification) get half each
+  const sets = (S.adsetsInUse && S.adsetsInUse.length ? S.adsetsInUse : [S.adsetId]);
+  const split = sets.length > 1 && daily >= SPLIT_MIN;
+  const mainBudget = split ? Math.round((daily / 2) * 100) / 100 : Math.max(MIN_DAILY, daily);
+  if (shouldRun && daily > 0 && !dry) {
+    for (const id of split ? sets : [sets[0]]) await creator.setDailyBudget(id, mainBudget);
+    for (const id of [S.adsetId, S.adset2Id].filter(Boolean)) {
+      const want = (split ? sets : [sets[0]]).includes(id) ? "ACTIVE" : "PAUSED";
+      try { const a = await graph(id, { fields: "status" }); if (a.status !== want) await creator.setStatus(id, want); } catch {}
     }
   }
+  S.adsetsInUse = split ? sets : [sets[0]];
 
   // 3b) every 3 days: audience check (age, places) — one careful change at most
   if (shouldRun) { try { const t = await audienceReview(st, S, creator, today, { dry }); if (t) changes.push("👥 " + t); } catch (e) { changes.push("⚠️ аудитория не проверена: " + String(e.message).slice(0, 80)); } }
 
-  // 4) finish tests: a test that beats the median moves into the main set
-  for (const t of S.tests || []) {
-    if (t.status !== "testing" || addDays(t.started, TEST_DAYS) > today) continue;
-    const r = perf.find((p) => p.id === t.adId) || { spend: 0, conv: 0 };
-    const cpc = r.conv ? r.spend / r.conv : Infinity;
-    if (!dry) await creator.setStatus(t.adId, "PAUSED");
-    if (cpc <= med * 1.1 && r.conv >= 2) {
-      t.status = "won";
-      if (!dry) { try { const id = await creator.createAd(S.adsetId, { id: t.post, name: t.name }); active.add(id); (S.adPosts = S.adPosts || {})[id] = t.post; } catch (e) { changes.push("⚠️ " + String(e.message).slice(0, 80)); } }
-      changes.push(`Тест «${t.name}» выиграл ($${cpc.toFixed(2)}) — добавлен в основную рекламу`);
-    } else { t.status = "lost"; changes.push(`Тест «${t.name}» не лучше текущих — остановлен`); }
-  }
-
-  // 5) fill free places with the next most-requested / strongest posts; start tests for new posts and owner requests
-  const tags = (await st.get("tags", { type: "json" })) || {};
-  const demand = demandMap((await st.get("dm/stats", { type: "json" })) || {}, tags);
-  const used = new Set([...Object.values(S.adPosts || {}), ...(S.retired || []), ...(S.tests || []).map((t) => t.post)]);
-  const posts = await loadCandidates(today);
-  const orgMax = Math.max(1, ...posts.map(scorePost));
-  const rank = (p) => 0.6 * (demand[p.id] || 0) + 0.4 * scorePost(p) / orgMax;
-  const fresh = posts.filter((p) => !used.has(p.id)).sort((a, b) => rank(b) - rank(a));
-  let created = 0; // at most 2 new ads per run, so a run always finishes within Netlify's time limit
-  while (active.size < MAX_ACTIVE && fresh.length && shouldRun && created < 2) {
-    created++;
-    const p = fresh.shift();
-    if (!dry) {
-      try { const id = await creator.createAd(S.adsetId, { id: p.id, name: `Пост ${p.ts.slice(0, 10)}` }); active.add(id); (S.adPosts = S.adPosts || {})[id] = p.id; }
-      catch (e) {
-        if (isBlockedCreate(e)) { S.creationBlocked = true; S.wanted = p.id; break; }  // app not Live yet: ask for a manual ad, try nothing else
-        S.retired = [...(S.retired || []), p.id]; continue;                           // not allowed as an ad (e.g. music rights): skip for good
-      }
-    }
-    changes.push(`Добавлено объявление: пост от ${human(p.ts.slice(0, 10))}`);
-  }
-  const requests = (await st.get("ads/requests", { type: "json" })) || [];
-  const newPosts = posts.filter((p) => !used.has(p.id) && p.ts.slice(0, 10) >= addDays(today, -14) && scorePost(p) >= median(posts.map(scorePost)));
-  const toTest = [...requests.map((r) => r.post), ...newPosts.map((p) => p.id)].filter((id, i, a) => a.indexOf(id) === i && !used.has(id)).slice(0, 2);
-  if (toTest.length && shouldRun && S.testAdsetId) {
-    for (const post of toTest) {
-      const name = `Тест ${post.slice(-4)}`;
-      if (!dry) {
-        try { const adId = await creator.createAd(S.testAdsetId, { id: post, name }); (S.tests = S.tests || []).push({ post, adId, name, started: today, status: "testing" }); }
-        catch (e) {
-          if (isBlockedCreate(e)) { S.creationBlocked = true; S.wanted = S.wanted || post; break; }
-          (S.tests = S.tests || []).push({ post, name, started: today, status: "lost", note: "не допущен Meta" }); continue;
-        }
-      }
-      changes.push(`Начат тест поста (${requests.some((r) => r.post === post) ? "по просьбе" : "новый пост"})`);
-    }
-    if (!dry) await st.setJSON("ads/requests", requests.filter((r) => !toTest.includes(r.post)));
-  }
-
-  // until the app is Live: once a week, ask in Telegram to add the next best post as an ad by hand
-  if (!dry && S.creationBlocked && S.wanted && (!S.askedWantedOn || S.askedWantedOn <= addDays(today, -7)) && active.size < MAX_ACTIVE) {
-    const p = posts.find((x) => x.id === S.wanted);
-    if (p) {
-      const text = `📣 Для рекламы нужен ещё один пост (в рекламе сейчас ${active.size} из ${MAX_ACTIVE}).\n\nДобавьте как объявление этот ${p.kind === "VIDEO" ? "рилс" : "пост"} от ${human(p.ts.slice(0, 10))}: ${p.permalink}\n\nAds Manager → кампания «Sakiné · Директ · Баку (авто)» → группа «Основная — женщины Баку» → + Создать объявление → «Использовать существующую публикацию» → этот пост → кнопка «Отправить сообщение» → Опубликовать.\n\n(Это нужно только пока Meta-приложение не опубликовано.)`;
-      for (const person of await getPeople(st)) { try { await send(person.chat_id, text); } catch {} }
-      S.askedWantedOn = today;
-    }
-  }
   if (!dry) {
-    await saveSettings(st, { activeAds: [...active], retired: S.retired || [], tests: S.tests || [], adPosts: S.adPosts || {}, lastRun: today, lastDaily: daily, learn: L, brake: null,
-      creationBlocked: !!S.creationBlocked, wanted: S.wanted || null, askedWantedOn: S.askedWantedOn || null });
+    await saveSettings(st, { slots: S.slots || [], activeAds: S.activeAds || [], adPosts: S.adPosts || {}, adsetsInUse: S.adsetsInUse, adset2Id: S.adset2Id || null,
+      pending: S.pending || null, queue: S.queue || [], tried: S.tried || {}, extendedOn: S.extendedOn || null, remindedFor: S.remindedFor || null,
+      lastRun: today, lastDaily: daily, learn: L, brake: null });
     for (const c of changes) await log(st, c);
   }
-  return { spent, daily, mainBudget, changes, learn: L };
+  return { spent, daily, perAdset: mainBudget, adsets: S.adsetsInUse, slots: S.slots, changes, learn: L };
 }
 
 // ---------- hourly guard ----------
@@ -383,15 +302,17 @@ export async function guard(context, creator, { now = new Date() } = {}) {
   if ((L.weakHours || []).includes(hour)) { want = "PAUSED"; why = "слабый час"; }
   if (S.brake === today) { want = "PAUSED"; why = "тормоз"; }
   else {
-    const t = await graph(`${S.adsetId}/insights`, { fields: "spend,actions", date_preset: "today" }).then((j) => (j.data && j.data[0]) || {}).catch(() => ({}));
+    const t = await graph(`${S.campaignId}/insights`, { fields: "spend,actions", date_preset: "today" }).then((j) => (j.data && j.data[0]) || {}).catch(() => ({}));
     if (num(t.spend) >= Math.max(4, 3 * avg) && conv(t) === 0) {
       want = "PAUSED"; why = "тормоз";
       await saveSettings(st, { brake: today });
       await log(st, `Сегодня $${num(t.spend).toFixed(2)} без единой переписки — реклама остановлена до утра`);
     }
   }
-  const a = await graph(S.adsetId, { fields: "status" });
-  if (a.status !== want) await creator.setStatus(S.adsetId, want);
+  for (const id of (S.adsetsInUse && S.adsetsInUse.length ? S.adsetsInUse : [S.adsetId])) {
+    const a = await graph(id, { fields: "status" });
+    if (a.status !== want) await creator.setStatus(id, want);
+  }
   return `ok $${spent.toFixed(2)} / $${S.monthlyCap} · ${hour}:00 ${want}${why ? " (" + why + ")" : ""}`;
 }
 
@@ -422,6 +343,7 @@ export async function report(context) {
     const b = ((doc && doc.records.bookings) || []).filter((x) => x.status !== "cancelled" && (x.dateOut || "").startsWith(mo)).length;
     if (b) L.push(`👗 Броней в этом месяце: ${b} · реклама на бронь ≈ $${(num(m.spend) / b).toFixed(2)}`);
   } catch {}
+  L.push("", slotsText(S));
   const logs = ((await st.get("ads/log", { type: "json" })) || []).filter((x) => x.day >= addDays(today, -7)).slice(-5);
   if (logs.length) L.push("", "<b>Что система изменила за неделю:</b>", ...logs.map((x) => `• ${x.text}`));
   const lr = S.learn;

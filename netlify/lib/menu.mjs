@@ -7,6 +7,7 @@ import { makePlan, planText, loadCandidates } from "./stories.mjs";
 import { dmTexts } from "./dm.mjs";
 import { report as adsReport, getSettings, saveSettings, log as adsLog, adsPerformance } from "./ads.mjs";
 import { writer } from "./ads-write.mjs";
+import { startPick, ownerDays, slotsText } from "./slots.mjs";
 
 const COMPETITORS = ["by_gunayrajabli", "gmoon_couture", "gozalincouture", "projectbridexvoila", "iconiccouturee"];
 const BACK = "⬅️ Главное меню";
@@ -35,12 +36,12 @@ const usd = (x) => "$" + num(x).toFixed(2).replace(/\.00$/, "");
 // ---------- screens ----------
 async function adsList(context) {
   const st = botStore(context), S = await getSettings(st), today = bakuToday();
-  if (!S.campaignId) return "🎯 Новая кампания ещё не создана — она запустится после оплаты долга и пополнения карты.";
+  if (!S.campaignId) return "🎯 Кампания ещё не создана.";
   const perf = await adsPerformance(S.campaignId, addDays(today, -7), addDays(today, -1));
-  const active = new Set(S.activeAds || []), tests = new Set((S.tests || []).filter((t) => t.status === "testing").map((t) => t.adId));
-  const rows = perf.filter((p) => active.has(p.id) || tests.has(p.id)).sort((a, b) => b.conv - a.conv)
-    .map((p) => `• ${tests.has(p.id) ? "🧪 " : ""}${p.name}: ${p.conv} переп., $${p.spend.toFixed(2)}${p.conv ? ` ($${(p.spend / p.conv).toFixed(2)})` : ""}`);
-  return ["<b>🎯 Объявления (7 дней)</b>", ""].concat(rows.length ? rows : ["Данных пока нет."], ["", "🧪 — тест на части бюджета"]).join("\n");
+  const live = new Set(S.activeAds || []);
+  const rows = perf.filter((p) => live.has(p.id)).sort((a, b) => b.conv - a.conv)
+    .map((p) => `• ${p.name}: ${p.conv} переп., $${p.spend.toFixed(2)}${p.conv ? ` ($${(p.spend / p.conv).toFixed(2)})` : ""}`);
+  return ["<b>🎯 Объявления</b>", "", slotsText(S), "", "<b>Последние 7 дней:</b>"].concat(rows.length ? rows : ["Данных пока нет."]).join("\n");
 }
 export async function setCap(context, v) {
   if (!(v >= 50 && v <= 5000)) return "Сумма должна быть от $50 до $5000.";
@@ -49,23 +50,6 @@ export async function setCap(context, v) {
   await adsLog(st, `Месячный лимит изменён на $${v}`);
   try { const { manage } = await import("./ads.mjs"); await manage(context, writer); } catch {}
   return `✅ Новый лимит: <b>$${v}</b> в месяц. Бюджет на оставшиеся дни пересчитан.`;
-}
-async function promotePicker(context, chatId) {
-  const posts = (await loadCandidates(bakuToday())).slice(0, 6);
-  for (const p of posts) {
-    const kb = { inline_keyboard: [[{ text: "➕ В рекламу", callback_data: `promote:${p.id}` }]] };
-    const cap = `${p.kind === "VIDEO" ? "🎬 Рилс" : "📷 Пост"} от ${human(p.ts.slice(0, 10))}`;
-    try { await tg("sendPhoto", { chat_id: chatId, photo: p.thumb || p.url, caption: cap, reply_markup: kb }); }
-    catch { await send(chatId, `${cap}\n${p.permalink}`, { reply_markup: kb }); }
-  }
-}
-export async function promoteAnswer(context, chatId, msgId, data) {
-  const m = /^promote:(\d+)$/.exec(data || ""); if (!m) return "";
-  const st = botStore(context), reqs = (await st.get("ads/requests", { type: "json" })) || [];
-  if (!reqs.some((r) => r.post === m[1])) reqs.push({ post: m[1], by: String(chatId), at: new Date().toISOString() });
-  await st.setJSON("ads/requests", reqs);
-  try { await tg("editMessageCaption", { chat_id: chatId, message_id: msgId, caption: "✅ Добавлено: тест начнётся при ближайшей проверке рекламы" }); } catch {}
-  return "Добавлено";
 }
 // Pause (after confirmation) or resume ads. Resume lets the manager switch on within the monthly limit.
 export async function adsPause(context, paused) {
@@ -271,6 +255,10 @@ export async function route(text, context, chatId) {
     await st.delete(`await/${chatId}`);
     return { text: await setCap(context, Number(t.replace(/\D/g, ""))), menu: "ads" };
   }
+  if (pending && pending.kind === "days" && /^\d{1,2}$/.test(t)) {
+    await st.delete(`await/${chatId}`);
+    return { text: await ownerDays(context, chatId, Number(t)), menu: "ads" };
+  }
   if (pending) await st.delete(`await/${chatId}`);
   switch (t) {
     case "/start": case "/menu": case BACK: return { text: "Главное меню 👇", menu: "main" };
@@ -304,7 +292,7 @@ export async function route(text, context, chatId) {
       return { text: await adsPause(context, false), menu: "ads" };
     }
     case "🎯 Объявления": return { text: await adsList(context), menu: "ads" };
-    case "➕ Продвигать пост": await promotePicker(context, chatId); return { text: "Нажмите «➕ В рекламу» под постом. Система протестирует его на части бюджета и оставит, если он приносит переписки дешевле.", menu: "ads" };
+    case "➕ Продвигать пост": return { text: await startPick(context, chatId), menu: "ads" };
 
     case "📋 План на сегодня": return { text: planText(await makePlan(context)), menu: "stories" };
     case "📈 Итоги сторис": return { text: await storyResults(st, context), menu: "stories" };
