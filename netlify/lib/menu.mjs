@@ -67,6 +67,25 @@ export async function promoteAnswer(context, chatId, msgId, data) {
   try { await tg("editMessageCaption", { chat_id: chatId, message_id: msgId, caption: "✅ Добавлено: тест начнётся при ближайшей проверке рекламы" }); } catch {}
   return "Добавлено";
 }
+// Pause (after confirmation) or resume ads. Resume lets the manager switch on within the monthly limit.
+export async function adsPause(context, paused) {
+  const st = botStore(context), S = await getSettings(st);
+  await saveSettings(st, { paused });
+  await adsLog(st, paused ? "Реклама поставлена на паузу вручную" : "Реклама запущена вручную");
+  if (paused) {
+    if (S.campaignId) { try { await writer.setStatus(S.campaignId, "PAUSED"); } catch (e) { return "⚠️ " + e.message.slice(0, 200); } }
+    return "⏸ Реклама на паузе. Нажмите «⏯ Пауза / Запуск», чтобы запустить.";
+  }
+  try { const { manage } = await import("./ads.mjs"); await manage(context, writer); } catch (e) { return "⚠️ " + e.message.slice(0, 200); }
+  return "▶️ Реклама запущена (в пределах месячного лимита).";
+}
+export async function adPauseAnswer(context, chatId, msgId, data) {
+  const m = /^adpause:(yes|no)$/.exec(data || ""); if (!m) return "";
+  try { await tg("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } }); } catch {}
+  const text = m[1] === "yes" ? await adsPause(context, true) : "Отменено — реклама продолжает работать.";
+  try { await send(chatId, text); } catch {}
+  return m[1] === "yes" ? "Пауза" : "Отменено";
+}
 export async function capAnswer(context, data) {
   const m = /^cap:(\d+)$/.exec(data || ""); if (!m) return "";
   return (await setCap(context, Number(m[1]))).replace(/<[^>]+>/g, "");
@@ -271,11 +290,11 @@ export async function route(text, context, chatId) {
       return { text: "Новый лимит применяется сразу: бюджет на оставшиеся дни месяца пересчитывается.", menu: "ads" };
     }
     case "⏯ Пауза / Запуск": {
-      const S = await getSettings(st), paused = !S.paused;
-      await saveSettings(st, { paused });
-      await adsLog(st, paused ? "Реклама поставлена на паузу вручную" : "Реклама запущена вручную");
-      if (S.campaignId) { try { await writer.setStatus(S.campaignId, paused ? "PAUSED" : "ACTIVE"); } catch (e) { return { text: "⚠️ " + e.message.slice(0, 200), menu: "ads" }; } }
-      return { text: paused ? "⏸ Реклама на паузе. Нажмите ещё раз, чтобы запустить." : "▶️ Реклама запущена (в пределах месячного лимита).", menu: "ads" };
+      const S = await getSettings(st);
+      if (S.paused) return { text: await adsPause(context, false), menu: "ads" };
+      await send(chatId, "⏸ Поставить рекламу на паузу?\nОбъявления перестанут показываться, пока вы снова не нажмёте «⏯ Пауза / Запуск».",
+        { reply_markup: { inline_keyboard: [[{ text: "⏸ Да, пауза", callback_data: "adpause:yes" }, { text: "Отмена", callback_data: "adpause:no" }]] } });
+      return { text: "Подтвердите кнопкой выше 👆", menu: "ads" };
     }
     case "🎯 Объявления": return { text: await adsList(context), menu: "ads" };
     case "➕ Продвигать пост": await promotePicker(context, chatId); return { text: "Нажмите «➕ В рекламу» под постом. Система протестирует его на части бюджета и оставит, если он приносит переписки дешевле.", menu: "ads" };
