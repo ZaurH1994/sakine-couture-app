@@ -1,7 +1,7 @@
-# Only the app itself is published as web pages. Everything else in the repo
+# Only the app itself (plus the privacy and data-deletion pages Meta requires) is published as web pages. Everything else in the repo
 # (the server code, SETUP.md, ...) stays private.
 [build]
-  command = "mkdir -p dist && cp index.html favicon.ico dist/"
+  command = "mkdir -p dist && cp index.html favicon.ico dist/ && cp public/*.html dist/"
   publish = "dist"
 
 [functions]
