@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 // Automatic Instagram Stories from existing posts and reels.
 // Plan once a day (5 slots), preview in Telegram 15 min before each slot with a Reject button,
 // publish automatically unless rejected.
@@ -176,9 +177,16 @@ export async function makePlan(context, { force = false } = {}) {
 
 function slim(m) { return m && { id: m.id, kind: m.kind, url: m.url, thumb: m.thumb, permalink: m.permalink, dress: m.dress || null }; }
 
+// Reels go to Instagram through our own address (/sv/…): Instagram refuses to re-download its own reel files
+// for a story (error 2207076), but accepts the same video from a normal web address.
+export function storyVideoUrl(id) {
+  const base = process.env.URL || "https://theleylicouture.netlify.app";
+  const sig = createHmac("sha256", process.env.SAKINE_SYNC_WRITE_KEY || "").update("story-video:" + id).digest("hex").slice(0, 32);
+  return `${base}/sv/${id}?s=${sig}`;
+}
 async function createContainer(m) {
   const p = { media_type: "STORIES" };
-  if (m.kind === "VIDEO") p.video_url = m.url; else p.image_url = m.url;
+  if (m.kind === "VIDEO") p.video_url = storyVideoUrl(m.id); else p.image_url = m.url;
   const j = await graph(`${IG_USER_ID}/media`, p, "POST");
   return j.id;
 }
@@ -210,22 +218,20 @@ export async function tick(context, now = new Date()) {
     const s = plan.slots[i]; if (!s.media) continue;
     const at = slotToUtc(plan.date, s.time), mins = (at - now) / 60000;
     if (s.state === "planned" && mins <= NOTICE_MIN && mins > -30) {
-      // prepare the story; if Meta refuses this media, fall back to the next backup
-      for (let tries = 0; tries < 4 && s.state === "planned"; tries++) {
+      // prepare the story (the planned post only — never a different one); two attempts, then report the reason
+      for (let tries = 0; tries < 2 && s.state === "planned"; tries++) {
         try { s.container = await createContainer(s.media); s.state = "notified"; }
-        catch (e) {
-          const bad = (await st.get("stories/bad", { type: "json" })) || [];
-          bad.push(s.media.id); await st.setJSON("stories/bad", [...new Set(bad)]);
-          const next = (plan.backups || []).shift();
-          if (!next) { s.state = "failed"; s.error = String(e.message).slice(0, 200); }
-          else s.media = slim(next);
-        }
+        catch (e) { s.errors = [...(s.errors || []), String(e.message).slice(0, 150)]; }
+      }
+      if (s.state === "planned") {
+        s.state = "failed"; s.error = (s.errors || []).at(-1);
+        for (const p of people) { try { await send(p.chat_id, `⚠️ Сторис в ${s.time} не подготовлена. Ответ Instagram: ${s.error}`); } catch {} }
       }
       if (s.state === "notified") { s.msgs = []; for (const p of people) { try { s.msgs.push({ chat: p.chat_id, id: await preview(p.chat_id, s, plan.date, i) }); } catch {} } }
       changed = true;
     } else if (s.state === "notified") {
-      // Instagram processes the file between the preview and the posting time. Check every tick:
-      // if it refuses the file, switch at once to a backup (photos first: they are ready in seconds)
+      // Instagram processes the file between the preview and the posting time. Check every tick;
+      // if it refuses the file, upload the same post once more, otherwise report Instagram's exact answer.
       try {
         const c = await graph(s.container, { fields: "status_code,status" });
         if (c.status_code === "FINISHED" && mins <= 0) {
@@ -234,24 +240,20 @@ export async function tick(context, now = new Date()) {
           const history = (await st.get("stories/history", { type: "json" })) || [];
           history.push({ mediaId: s.media.id, dressId: s.media.dress || null, date: plan.date, time: s.time, storyId: pub.id });
           await st.setJSON("stories/history", history.slice(-300));
-          for (const m of s.msgs || []) await setCaption(m.chat, m.id, `✅ Опубликовано в ${s.time}${s.replaced ? " (замена)" : ""}`);
+          for (const m of s.msgs || []) await setCaption(m.chat, m.id, `✅ Опубликовано в ${s.time}`);
         } else if (c.status_code === "ERROR" || c.status_code === "EXPIRED" || mins < -45) {
           const why = c.status || c.status_code || "timeout";
-          const bad = (await st.get("stories/bad", { type: "json" })) || [];
-          bad.push(s.media.id); await st.setJSON("stories/bad", [...new Set(bad)]);
           s.errors = [...(s.errors || []), `${s.media.kind}: ${String(why).slice(0, 120)}`];
-          const backups = plan.backups || [];
-          const bi = backups.findIndex((b) => b.kind !== "VIDEO");
-          const next = mins > -30 && (s.tries || 0) < 3 ? backups.splice(bi >= 0 ? bi : 0, 1)[0] : null;
+          // try the same post once more (a new upload); never swap in different content
           let ok = false;
-          if (next) {
-            try { s.media = next; s.container = await createContainer(next); s.tries = (s.tries || 0) + 1; s.replaced = true; ok = true; } catch (e) { s.errors.push(String(e.message).slice(0, 120)); }
+          if (mins > -30 && (s.tries || 0) < 1) {
+            try { s.container = await createContainer(s.media); s.tries = (s.tries || 0) + 1; ok = true; } catch (e) { s.errors.push(String(e.message).slice(0, 120)); }
           }
-          if (ok) {
-            for (const m of s.msgs || []) await setCaption(m.chat, m.id, `⚠️ Instagram не принял файл для сторис в ${s.time} — публикую замену через несколько минут.`);
-          } else {
+          if (!ok) {
             s.state = "failed"; s.error = String(why).slice(0, 200);
-            for (const m of s.msgs || []) await setCaption(m.chat, m.id, `⚠️ Сторис в ${s.time} не опубликована: Instagram не принял файл, а замену подготовить не успел.`);
+            const bad = (await st.get("stories/bad", { type: "json" })) || [];
+            bad.push(s.media.id); await st.setJSON("stories/bad", [...new Set(bad)]);
+            for (const m of s.msgs || []) await setCaption(m.chat, m.id, `⚠️ Сторис в ${s.time} не опубликована. Ответ Instagram: ${String(why).slice(0, 120)}`);
           }
         }
       } catch (e) { s.error = String(e.message).slice(0, 200); }
