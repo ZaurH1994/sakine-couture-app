@@ -5,16 +5,16 @@ import { botStore, send, tg, bakuToday, addDays, human, loadLatest } from "./tel
 import { graph, IG_USER_ID } from "./meta.mjs";
 import { makePlan, planText, loadCandidates } from "./stories.mjs";
 import { dmTexts } from "./dm.mjs";
+import { report as adsReport, getSettings, saveSettings, log as adsLog, adsPerformance } from "./ads.mjs";
+import { writer } from "./ads-write.mjs";
 
-const AD_ACCOUNT = "act_595503193240347";
-const MONTHLY_CAP_USD = 260; // agreed hard limit; ad changes stay disabled until the owner approves the strategy
 const COMPETITORS = ["by_gunayrajabli", "gmoon_couture", "gozalincouture", "projectbridexvoila", "iconiccouturee"];
 const BACK = "⬅️ Главное меню";
 
 const kb = (rows) => ({ reply_markup: { keyboard: rows.map((r) => r.map((text) => ({ text }))), resize_keyboard: true, is_persistent: true } });
 export const MENUS = {
   main: kb([["📣 Реклама", "📸 Сторис"], ["📊 Статистика", "💬 Клиентки"], ["⚙️ Настройки"]]),
-  ads: kb([["📈 Состояние рекламы"], ["💰 Бюджет", "⏯ Пауза / Запуск"], ["🎯 Объявления", "💡 Предложения"], ["🗓 Отчёт за неделю"], [BACK]]),
+  ads: kb([["📈 Отчёт"], ["💰 Лимит в месяц", "⏯ Пауза / Запуск"], ["🎯 Объявления", "➕ Продвигать пост"], [BACK]]),
   stories: kb([["📋 План на сегодня", "📈 Итоги сторис"], ["⏸ Пауза сторис", "▶️ Включить сторис"], ["⏭ Пропустить следующую", "🕘 История"], [BACK]]),
   stats: kb([["💵 Деньги", "📱 Instagram"], ["🔁 Путь клиентки", "🏆 Конкуренты"], [BACK]]),
   clients: kb([["📥 Новые", "⏳ Без ответа"], ["⚡ Скорость ответа", "⏰ Когда пишут"], ["🔥 Что спрашивают"], [BACK]]),
@@ -31,46 +31,46 @@ export async function isAllowed(st, chatId) {
 // ---------- helpers ----------
 const num = (x) => parseFloat(x) || 0;
 const usd = (x) => "$" + num(x).toFixed(2).replace(/\.00$/, "");
-const act = (row, k) => num(((row.actions || []).find((a) => a.action_type === k) || {}).value);
-const MSG = "onsite_conversion.messaging_conversation_started_7d";
-async function adsInsights(preset) {
-  const j = await graph(`${AD_ACCOUNT}/insights`, { fields: "spend,reach,impressions,frequency,actions", date_preset: preset });
-  return (j.data && j.data[0]) || {};
-}
 
 // ---------- screens ----------
-async function adsStatus() {
-  const acc = await graph(AD_ACCOUNT, { fields: "account_status,amount_spent,balance,currency" });
-  const st = { 1: "активен ✅", 2: "отключён ⛔", 3: "долг по оплате ⚠️", 7: "на проверке", 9: "льготный период" }[acc.account_status] || `статус ${acc.account_status}`;
-  const [w, m] = await Promise.all([adsInsights("last_7d"), adsInsights("this_month")]);
-  const conv = act(w, MSG), cpc = conv ? num(w.spend) / conv : 0;
-  return [
-    "<b>📈 Состояние рекламы</b>", "",
-    `Аккаунт: ${st}`,
-    acc.balance && num(acc.balance) > 0 ? `К оплате: ${usd(num(acc.balance) / 100)}` : null,
-    "",
-    `<b>7 дней:</b> потрачено ${usd(w.spend || 0)}, переписок ${conv}${conv ? `, ${usd(cpc)} за переписку` : ""}`,
-    `<b>Этот месяц:</b> ${usd(m.spend || 0)} из лимита ${usd(MONTHLY_CAP_USD)}`,
-    "",
-    "Цель: ≤ $1 за переписку. История: лучший месяц — $0,98.",
-  ].filter((x) => x !== null).join("\n");
+async function adsList(context) {
+  const st = botStore(context), S = await getSettings(st), today = bakuToday();
+  if (!S.campaignId) return "🎯 Новая кампания ещё не создана — она запустится после оплаты долга и пополнения карты.";
+  const perf = await adsPerformance(S.campaignId, addDays(today, -7), addDays(today, -1));
+  const active = new Set(S.activeAds || []), tests = new Set((S.tests || []).filter((t) => t.status === "testing").map((t) => t.adId));
+  const rows = perf.filter((p) => active.has(p.id) || tests.has(p.id)).sort((a, b) => b.conv - a.conv)
+    .map((p) => `• ${tests.has(p.id) ? "🧪 " : ""}${p.name}: ${p.conv} переп., $${p.spend.toFixed(2)}${p.conv ? ` ($${(p.spend / p.conv).toFixed(2)})` : ""}`);
+  return ["<b>🎯 Объявления (7 дней)</b>", ""].concat(rows.length ? rows : ["Данных пока нет."], ["", "🧪 — тест на части бюджета"]).join("\n");
 }
-async function adsWeek() {
-  const j = await graph(`${AD_ACCOUNT}/insights`, { fields: "ad_name,spend,actions,frequency", level: "ad", date_preset: "last_7d" });
-  const rows = (j.data || []).sort((a, b) => num(b.spend) - num(a.spend));
-  if (!rows.length) return "<b>🗓 Отчёт за неделю</b>\n\nЗа 7 дней рекламы не было.";
-  return ["<b>🗓 Отчёт за неделю</b>", ""].concat(rows.map((r) => {
-    const c = act(r, MSG); return `• ${r.ad_name}: ${usd(r.spend)}, переписок ${c}${c ? ` (${usd(num(r.spend) / c)})` : ""}`;
-  })).join("\n");
+export async function setCap(context, v) {
+  if (!(v >= 50 && v <= 5000)) return "Сумма должна быть от $50 до $5000.";
+  const st = botStore(context);
+  await saveSettings(st, { monthlyCap: v });
+  await adsLog(st, `Месячный лимит изменён на $${v}`);
+  try { const { manage } = await import("./ads.mjs"); await manage(context, writer); } catch {}
+  return `✅ Новый лимит: <b>$${v}</b> в месяц. Бюджет на оставшиеся дни пересчитан.`;
 }
-async function adsList() {
-  const j = await graph(`${AD_ACCOUNT}/ads`, { fields: "name,effective_status", limit: 50 });
-  const on = (j.data || []).filter((a) => a.effective_status === "ACTIVE");
-  return ["<b>🎯 Объявления</b>", "", `Включено: ${on.length}`].concat(on.map((a) => `• ${a.name}`),
-    ["", "Старая кампания «Insta Trafik» ещё включена — её нужно остановить до пополнения карты (см. стратегию)."]).join("\n");
+async function promotePicker(context, chatId) {
+  const posts = (await loadCandidates(bakuToday())).slice(0, 6);
+  for (const p of posts) {
+    const kb = { inline_keyboard: [[{ text: "➕ В рекламу", callback_data: `promote:${p.id}` }]] };
+    const cap = `${p.kind === "VIDEO" ? "🎬 Рилс" : "📷 Пост"} от ${human(p.ts.slice(0, 10))}`;
+    try { await tg("sendPhoto", { chat_id: chatId, photo: p.thumb || p.url, caption: cap, reply_markup: kb }); }
+    catch { await send(chatId, `${cap}\n${p.permalink}`, { reply_markup: kb }); }
+  }
 }
-const ADS_LOCKED = "🔒 Управление рекламой (бюджет, пауза, предложения) включится после утверждения стратегии.\n" +
-  `Лимит: ${usd(MONTHLY_CAP_USD)} в месяц — кнопки не позволят его превысить, каждое изменение нужно будет подтвердить.`;
+export async function promoteAnswer(context, chatId, msgId, data) {
+  const m = /^promote:(\d+)$/.exec(data || ""); if (!m) return "";
+  const st = botStore(context), reqs = (await st.get("ads/requests", { type: "json" })) || [];
+  if (!reqs.some((r) => r.post === m[1])) reqs.push({ post: m[1], by: String(chatId), at: new Date().toISOString() });
+  await st.setJSON("ads/requests", reqs);
+  try { await tg("editMessageCaption", { chat_id: chatId, message_id: msgId, caption: "✅ Добавлено: тест начнётся при ближайшей проверке рекламы" }); } catch {}
+  return "Добавлено";
+}
+export async function capAnswer(context, data) {
+  const m = /^cap:(\d+)$/.exec(data || ""); if (!m) return "";
+  return (await setCap(context, Number(m[1]))).replace(/<[^>]+>/g, "");
+}
 
 async function instagram() {
   const now = Math.floor(Date.now() / 1000);
@@ -215,6 +215,12 @@ export async function route(text, context, chatId) {
     const s = await st.get("dm/stats", { type: "json" });
     return s ? await f(s) : "Данные Директа собираются — загляните через час.";
   };
+  const pending = await st.get(`await/${chatId}`, { type: "json" });
+  if (pending && pending.kind === "cap" && /^\$?\s*\d{2,4}\s*\$?$/.test(t)) {
+    await st.delete(`await/${chatId}`);
+    return { text: await setCap(context, Number(t.replace(/\D/g, ""))), menu: "ads" };
+  }
+  if (pending) await st.delete(`await/${chatId}`);
   switch (t) {
     case "/start": case "/menu": case BACK: return { text: "Главное меню 👇", menu: "main" };
     case "📣 Реклама": return { text: "📣 <b>Реклама</b> — выберите раздел 👇", menu: "ads" };
@@ -223,10 +229,24 @@ export async function route(text, context, chatId) {
     case "💬 Клиентки": return { text: "💬 <b>Клиентки</b> — данные Директа обновляются каждый час 👇", menu: "clients" };
     case "⚙️ Настройки": return { text: "⚙️ <b>Настройки</b> 👇", menu: "settings" };
 
-    case "📈 Состояние рекламы": return { text: await adsStatus(), menu: "ads" };
-    case "🗓 Отчёт за неделю": return { text: await adsWeek(), menu: "ads" };
-    case "🎯 Объявления": return { text: await adsList(), menu: "ads" };
-    case "💰 Бюджет": case "⏯ Пауза / Запуск": case "💡 Предложения": return { text: ADS_LOCKED, menu: "ads" };
+    case "📈 Отчёт": return { text: await adsReport(context), menu: "ads" };
+    case "💰 Лимит в месяц": {
+      const S = await getSettings(st);
+      const opts = [200, 260, 300, 350, 400].map((v) => ({ text: (v === S.monthlyCap ? "✅ " : "") + "$" + v, callback_data: `cap:${v}` }));
+      await send(chatId, `💰 Лимит на месяц сейчас: <b>$${S.monthlyCap}</b>.\nРеклама никогда не потратит больше. Выберите новый или напишите сумму числом:`,
+        { reply_markup: { inline_keyboard: [opts.slice(0, 3), opts.slice(3)] } });
+      await st.setJSON(`await/${chatId}`, { kind: "cap" });
+      return { text: "Новый лимит применяется сразу: бюджет на оставшиеся дни месяца пересчитывается.", menu: "ads" };
+    }
+    case "⏯ Пауза / Запуск": {
+      const S = await getSettings(st), paused = !S.paused;
+      await saveSettings(st, { paused });
+      await adsLog(st, paused ? "Реклама поставлена на паузу вручную" : "Реклама запущена вручную");
+      if (S.campaignId) { try { await writer.setStatus(S.campaignId, paused ? "PAUSED" : "ACTIVE"); } catch (e) { return { text: "⚠️ " + e.message.slice(0, 200), menu: "ads" }; } }
+      return { text: paused ? "⏸ Реклама на паузе. Нажмите ещё раз, чтобы запустить." : "▶️ Реклама запущена (в пределах месячного лимита).", menu: "ads" };
+    }
+    case "🎯 Объявления": return { text: await adsList(context), menu: "ads" };
+    case "➕ Продвигать пост": await promotePicker(context, chatId); return { text: "Нажмите «➕ В рекламу» под постом. Система протестирует его на части бюджета и оставит, если он приносит переписки дешевле.", menu: "ads" };
 
     case "📋 План на сегодня": return { text: planText(await makePlan(context)), menu: "stories" };
     case "📈 Итоги сторис": return { text: await storyResults(st, context), menu: "stories" };
