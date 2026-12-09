@@ -104,7 +104,7 @@ const CATS = [
 export function computeStats(cache, now = new Date(), vision = {}) {
   const today = bakuToday(now), d7 = addDays(today, -6), d30 = addDays(today, -29), d60 = addDays(today, -59);
   let newToday = 0, newWeek = 0;
-  const unanswered = [], speeds = [], hours = {}, wdays = {}, cats = {}, asked = {}, wdh = {}, starts = [], storyReplies = {};
+  const unanswered = [], speeds = [], hours = {}, wdays = {}, cats = {}, asked = {}, asked7 = {}, wdh = {}, starts = [], storyReplies = {};
   const WD = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
   for (const c of Object.values(cache)) {
     const m = c.m; if (!m.length) continue;
@@ -122,6 +122,7 @@ export function computeStats(cache, now = new Date(), vision = {}) {
       const d = day(x.t);
       const post = x.p || (x.img && vision[x.img] && vision[x.img] !== "none" ? vision[x.img] : null);
       if (post && d >= d30) asked[post] = (asked[post] || 0) + 1;
+      if (post && d >= d7) asked7[post] = (asked7[post] || 0) + 1;
       if (d >= d60) { const bt = bakuTime(x.t), w = bt.getUTCDay(), hh = bt.getUTCHours(); (wdh[w] = wdh[w] || {})[hh] = (wdh[w][hh] || 0) + 1; }  // weekday × hour, 60 days
       if (d >= d30) { const bt = bakuTime(x.t); hours[bt.getUTCHours()] = (hours[bt.getUTCHours()] || 0) + 1; wdays[WD[bt.getUTCDay()]] = (wdays[WD[bt.getUTCDay()]] || 0) + 1; }
       if (d >= d7) {
@@ -139,7 +140,7 @@ export function computeStats(cache, now = new Date(), vision = {}) {
     unanswered: unanswered.length, oldestWaitMin: unanswered.length ? Math.max(...unanswered.map((u) => u.min)) : 0,
     waitingList: unanswered.sort((a, b) => b.min - a.min).slice(0, 10),
     medianReplyMin: speeds.length ? speeds[Math.floor(speeds.length / 2)] : null, replies: speeds.length,
-    hours, wdays, cats, asked, wdh, starts: starts.sort((a, b) => a - b), storyReplies,
+    hours, wdays, cats, asked, asked7, wdh, starts: starts.sort((a, b) => a - b), storyReplies,
   };
 }
 

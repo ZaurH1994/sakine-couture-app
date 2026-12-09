@@ -14,7 +14,7 @@ export const MSG = "onsite_conversion.messaging_conversation_started_7d";
 export const DEFAULT_CAP = 260;
 const MIN_DAILY = 3, SPLIT_MIN = 5;   // two ad sets need at least $5/day together (Meta minimum per ad set)
 // Spend weights by weekday (Sun..Sat), from when clients write most (Fri, Sat, Mon).
-const WEIGHT = { 0: 1.0, 1: 1.25, 2: 0.85, 3: 0.85, 4: 1.0, 5: 1.25, 6: 1.25 };
+const WEIGHT = { 0: 1.25, 1: 1.25, 2: 0.85, 3: 0.85, 4: 1.0, 5: 1.25, 6: 1.25 };   // strong: Fri, Sat, Sun, Mon
 const num = (x) => parseFloat(x) || 0;
 const wd = (iso) => new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10))).getUTCDay();
 export const isBlockedCreate = (e) => /development mode|does not have the capability|must be in public/i.test(String(e && e.message));
@@ -325,6 +325,20 @@ export async function guard(context, creator, { now = new Date() } = {}) {
     }
   } catch {}
   if (S.paused || !S.adsetId) return `ok $${spent.toFixed(2)} / $${S.monthlyCap}`;
+  // trial clearly better than the main ad already today? switch now (the full decision runs, at most once a day)
+  try {
+    const ch = (S.slots || []).find((x) => x.source === "auto" && x.role === "challenger"), cm = (S.slots || []).find((x) => x.source === "auto" && x.role === "champion");
+    if (ch && cm && S.switchCheckedOn !== today && ch.started <= addDays(today, -1)) {
+      const q = (id) => graph(`${id}/insights`, { fields: "spend,actions", time_range: JSON.stringify({ since: ch.started, until: today }) }).then((j) => (j.data && j.data[0]) || {});
+      const [a, b] = await Promise.all([q(ch.adId), q(cm.adId)]);
+      const avg = (S.learn && S.learn.cpc) || 1.5, { eff } = await import("./slots.mjs");
+      if (conv(a) >= 5 && eff(num(a.spend), conv(a), avg) > 1.05 * eff(num(b.spend), conv(b), avg)) {
+        await saveSettings(st, { switchCheckedOn: today });
+        const r = await manage(context, creator);
+        for (const p of await getPeople(st)) { try { await send(p.chat_id, "📣 <b>Реклама</b>\n" + (r.changes || []).filter((c) => /🏆|💰/.test(c)).join("\n")); } catch {} }
+      }
+    }
+  } catch {}
   const hour = (now.getUTCHours() + 4) % 24, L = S.learn || {}, avg = L.cpc || 2;
   let want = "ACTIVE", why = "";
   if ((L.weakHours || []).includes(hour)) { want = "PAUSED"; why = "слабый час"; }

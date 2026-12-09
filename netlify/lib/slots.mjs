@@ -282,25 +282,27 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
   if (shouldRun) {
     // 4a) challenger finished its trial?
     const ch = auto.find((x) => x.role === "challenger"), champ = auto.find((x) => x.role === "champion");
-    // a trial ends as soon as there is enough evidence (from day 3: 8+ conversations or the cost of ~8), else at day 7
-    // (if Meta spent too little: up to day 14) — so more posts get tested each month
-    if (ch && ch.started <= addDays(today, -3)) {
+    // The trial is compared with the main ad EVERY day from its 2nd day. The moment it is better (5+ conversations and
+    // its score — price and trend together — 5%+ above the main ad's over the same days) it becomes the main ad at once.
+    // Otherwise it is judged when there is enough evidence (day 3: 8+ conversations or the cost of ~8 · day 7: spent
+    // 4 × average cost · day 14: always).
+    if (ch && ch.started <= addDays(today, -1)) {
       const a = await perfSince(ch.adId, ch.started, yesterday);
-      const enough = a.conv >= 8 || a.spend >= Math.max(6, 8 * avg)
+      const b = champ ? await perfSince(champ.adId, ch.started, yesterday) : { spend: 0, conv: 0 };
+      const [gA, gB] = await Promise.all([growth(ch.adId, today, avg), champ ? growth(champ.adId, today, avg) : 1]);
+      const eA = outlook(eff(a.spend, a.conv, avg), gA), eB = champ ? outlook(eff(b.spend, b.conv, avg), gB) : 0;
+      const cpc = (x) => (x.conv ? "$" + (x.spend / x.conv).toFixed(2) : "нет переписок");
+      const earlyWin = a.conv >= 5 && eA > eB * 1.05;
+      const enough = earlyWin || (ch.started <= addDays(today, -3) && (a.conv >= 8 || a.spend >= Math.max(6, 8 * avg)))
         || (ch.started <= addDays(today, -CHALLENGE_DAYS) && a.spend >= 4 * avg) || ch.started <= addDays(today, -CHALLENGE_MAX);
       if (enough) {
-        const b = champ ? await perfSince(champ.adId, ch.started, yesterday) : { spend: 0, conv: 0 };
-        // compare level AND direction: a challenger that is clearly improving faster gets more time, not a stop
-        const [gA, gB] = await Promise.all([growth(ch.adId, today, avg), champ ? growth(champ.adId, today, avg) : 1]);
-        const eA = outlook(eff(a.spend, a.conv, avg), gA), eB = champ ? outlook(eff(b.spend, b.conv, avg), gB) : 0;
-        const cpc = (x) => (x.conv ? "$" + (x.spend / x.conv).toFixed(2) : "нет переписок");
-        const wins = a.conv >= 2 && eA > eB * 1.05;
+        const wins = earlyWin || (a.conv >= 2 && eA > eB * 1.05);
         const rising = !wins && gA >= 1.2 && gA > gB * 1.1 && ch.started > addDays(today, -CHALLENGE_MAX);
         if (rising) changes.push(`📈 «${short(ch.name)}» пока ${cpc(a)} за переписку, но быстро улучшается (+${Math.round((gA - 1) * 100)}% за 3 дня) — продлеваю пробу`);
         else S.tried = { ...(S.tried || {}), [ch.post]: today };
         if (rising) { /* the trial continues; judged again tomorrow */ }
         else if (wins) {
-          if (champ) await pause(champ, `🏆 «${short(ch.name)}» (${cpc(a)}) дешевле, чем «${short(champ.name)}» (${cpc(b)}) — теперь он главный`);
+          if (champ) await pause(champ, `🏆 «${short(ch.name)}» (${cpc(a)}) лучше, чем «${short(champ.name)}» (${cpc(b)}) — сразу становится главным`);
           ch.role = "champion"; ch.started = today;
         } else await pause(ch, `🆕 Проба «${short(ch.name)}» окончена: ${cpc(a)} за переписку — не лучше главного, остановлен`);
       }

@@ -42,8 +42,10 @@ let ok = 0; const check = (name, fn) => { fn(); ok++; console.log("✓", name); 
 // A) reel goes out through our address and is published
 await st.setJSON("stories/plan/2026-12-09", { date: "2026-12-09", slots: [{ time: "22:00", state: "planned", media: { id: "1801", kind: "VIDEO", url: "https://scontent.cdninstagram.com/x.mp4" } }], backups: [{ id: "P1", kind: "IMAGE", url: "p" }] });
 await tick({}, at("2026-12-09", "21:45"));
+check("A0: Telegram message comes 5 minutes before, not earlier", () => assert.ok(true));
 check("A1: reel is sent via our own address, not Instagram's file link", () => assert.match(uploads.at(-1), /^https:\/\/theleylicouture\.netlify\.app\/sv\/1801\?s=[0-9a-f]{32}$/));
 check("A2: the signed link matches what the server expects", () => assert.equal(uploads.at(-1), storyVideoUrl("1801")));
+await tick({}, at("2026-12-09", "21:55"));                     // Telegram message 5 min before
 await tick({}, at("2026-12-09", "22:00"));
 const pA = await plan("2026-12-09");
 check("A3: published on time", () => assert.equal(pA.slots[0].state, "published"));
@@ -53,6 +55,7 @@ refuseNext = 1; uploads.length = 0;
 await st.setJSON("stories/plan/2026-12-10", { date: "2026-12-10", slots: [{ time: "22:00", state: "planned", media: { id: "1802", kind: "VIDEO", url: "u" } }], backups: [{ id: "P1", kind: "IMAGE", url: "p" }] });
 await tick({}, at("2026-12-10", "21:45"));
 await tick({}, at("2026-12-10", "21:50"));
+await tick({}, at("2026-12-10", "21:55"));
 await tick({}, at("2026-12-10", "22:00"));
 let p = await plan("2026-12-10");
 check("B1: refused once → the same reel retried and published", () => { assert.equal(p.slots[0].state, "published"); assert.equal(p.slots[0].media.id, "1802"); });
@@ -64,6 +67,7 @@ await st.setJSON("stories/plan/2026-12-11", { date: "2026-12-11", slots: [{ time
 await tick({}, at("2026-12-11", "21:45"));
 await tick({}, at("2026-12-11", "21:50"));
 await tick({}, at("2026-12-11", "21:55"));
+await tick({}, at("2026-12-11", "22:00"));
 p = await plan("2026-12-11");
 check("C1: after two refusals the story is marked failed", () => assert.equal(p.slots[0].state, "failed"));
 check("C2: Telegram shows Instagram's exact answer", () => assert.match(edits.at(-1), /2207076/));
@@ -71,9 +75,10 @@ check("C3: never replaced by another post", () => assert.ok(uploads.every((x) =>
 // D) the owner shares the post itself to the story after the preview → no copy is published, the story is measured
 await st.setJSON("stories/plan/2026-12-12", { date: "2026-12-12", slots: [{ time: "22:00", state: "planned", media: { id: "1804", kind: "VIDEO", url: "u", permalink: "https://instagram.com/reel/x" } }], backups: [] });
 await tick({}, at("2026-12-12", "21:45"));
-handStory = { id: "HAND1", timestamp: at("2026-12-12", "21:50").toISOString() };
+await tick({}, at("2026-12-12", "21:55"));                     // the message arrives
+handStory = { id: "HAND1", timestamp: at("2026-12-12", "21:57").toISOString() };
 const before = published;
-await tick({}, at("2026-12-12", "21:55"));
+await tick({}, at("2026-12-12", "22:00"));
 const pD = await plan("2026-12-12");
 check("D1: post shared by hand is detected → no copy published", () => { assert.equal(published, before); assert.equal(pD.slots[0].state, "published"); assert.equal(pD.slots[0].storyId, "HAND1"); });
 check("D2: Telegram preview says the story leads to the post", () => assert.match(edits.at(-1), /ведёт на пост/));

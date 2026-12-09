@@ -8,7 +8,8 @@ import { loadLatest } from "./telegram.mjs";
 import { collectSnapshots, intradayDecision, storyInsights, storyMessages, addResult, msgRate, reviewText, weekdayOf } from "./story-outcomes.mjs";
 
 export const SLOTS_PER_DAY = 5;
-const NOTICE_MIN = 15;
+const NOTICE_MIN = 15;           // the file is prepared 15 min before (Instagram needs time for videos)
+const TELL_MIN = 5;              // the Telegram message comes 5 min before
 const REPEAT_DAYS = 14;
 const EARLIEST = 10, LATEST = 23;          // Baku hours allowed
 const MIN_GAP_H = 2;
@@ -75,7 +76,7 @@ export function pickSlots(scores, n = SLOTS_PER_DAY) {
 
 // ---------- 2) choose the posts: self-learning, aimed at bookings ----------
 // Stories per day (Sun..Sat): more on the busiest DM days (Fri, Sat, Mon), 3–5 always.
-const BASE_COUNT = { 0: 4, 1: 5, 2: 3, 3: 3, 4: 4, 5: 5, 6: 5 };
+const BASE_COUNT = { 0: 5, 1: 5, 2: 3, 3: 3, 4: 4, 5: 5, 6: 5 };   // strong: Fri, Sat, Sun, Mon
 export function storiesCount(iso, adj = 0) {
   const [y, m, d] = iso.split("-").map(Number);
   return Math.max(3, Math.min(5, BASE_COUNT[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] + adj));
@@ -86,7 +87,7 @@ export function scorePost(m) {
 }
 // Score each post: how strong it is organically, how it did as a story, how much money its dress makes,
 // plus a small "try me" bonus for posts rarely shown, so the system keeps discovering what works.
-export function rankCandidates(cands, { learn = {}, tags = {}, dressValue = {}, demand = {}, msgLearn = null, hot = {} } = {}) {
+export function rankCandidates(cands, { learn = {}, tags = {}, dressValue = {}, demand = {}, msgLearn = null, hot = {}, tiers = {}, today = "" } = {}) {
   const media = learn.media || {};
   const byMsg = msgLearn && msgLearn.all && msgLearn.all.n >= 10;     // enough stories measured by messages
   const org = cands.map(scorePost), orgMax = Math.max(1, ...org);
@@ -108,7 +109,9 @@ export function rankCandidates(cands, { learn = {}, tags = {}, dressValue = {}, 
     const n = (media[c.id] || {}).n || 0;
     const explore = 0.15 * Math.sqrt(Math.log(shows + 2) / (n + 1));
     const isHot = (dress && hot[dress]) || hot[c.id] ? 0.15 : 0;     // 2+ replies in a story's first hour yesterday
-    return { ...c, dress, score: (byMsg ? 0.15 * o + 0.45 * p + 0.2 * v + 0.2 * q : 0.25 * o + 0.3 * p + 0.25 * v + 0.2 * q) + explore + isHot };
+    const tier = tiers[c.id];                                        // passed a step-up test in the last 14 days → stays strong
+    const stepUp = tier && tier.result === "pass" && (!today || tier.date >= addDays(today, -14)) ? 0.15 : 0;
+    return { ...c, dress, score: (byMsg ? 0.15 * o + 0.45 * p + 0.2 * v + 0.2 * q : 0.25 * o + 0.3 * p + 0.25 * v + 0.2 * q) + explore + isHot + stepUp };
   }).sort((a, b) => b.score - a.score);
 }
 // Rules: same post not within 14 days; same dress max once a day and 3 times a week; no format over 60% of the day.
@@ -195,13 +198,25 @@ export function dayWeights(dmStats = {}, msgLearn = {}) {
 // morning and a weak post never takes a Saturday evening. One slot a day (the middle one) is kept for a post that
 // has never been shown as a story, so the system keeps discovering. Rules: a post once in 14 days, a dress once a day
 // and at most 3 times in 7 days, one format at most 60% of a day.
-export function assignWeek(days, ranked, { history = [], bad = [], today, shown = {} }) {
+// Rising interest: a post (or its dress) that clients ask about clearly more in the last 7 days than before
+// (2+ questions and at least twice the earlier daily rate), or that got 2+ story replies in its first hour yesterday.
+export function risingPosts(dmStats = {}, tags = {}, hot = {}) {
+  const a30 = (dmStats && dmStats.asked) || {}, a7 = (dmStats && dmStats.asked7) || {};
+  const byKey = (src) => { const o = {}; for (const [p, n] of Object.entries(src)) { o[p] = (o[p] || 0) + n; const d = tags[p]; if (d && d !== "none") o["d:" + d] = (o["d:" + d] || 0) + n; } return o; };
+  const A30 = byKey(a30), A7 = byKey(a7), out = new Set();
+  for (const [k, n7] of Object.entries(A7)) { const before = Math.max(0, (A30[k] || 0) - n7) / 23; if (n7 >= 2 && n7 / 7 >= 2 * before) out.add(k); }
+  for (const k of Object.keys(hot)) out.add(k.startsWith("d:") ? k : (tags[k] ? "d:" + tags[k] : k));
+  return out;
+}
+export function assignWeek(days, ranked, { history = [], bad = [], today, shown = {}, rising = new Set(), tiers = {} }) {
   const badSet = new Set(bad), recent = new Set(history.filter((h) => h.date >= addDays(today, -REPEAT_DAYS)).map((h) => h.mediaId));
   const dressWeek = {}; history.filter((h) => h.date >= addDays(today, -6) && h.dressId).forEach((h) => { dressWeek[h.dressId] = (dressWeek[h.dressId] || 0) + 1; });
   const slots = [];
   for (const d of days) {
     const ss = d.slots.map((x) => ({ date: d.date, time: x.time, strength: d.weight * (0.5 + 0.5 * x.s), n: d.slots.length }));
     if (ss.length >= 3) { const mid = [...ss].sort((a, b) => a.strength - b.strength)[Math.floor(ss.length / 2)]; mid.explore = true; }
+    // the 2nd-strongest slot of each day is a "step-up test" for a post whose interest is rising (if there is one)
+    if (ss.length >= 3) { const sec = [...ss].sort((a, b) => b.strength - a.strength)[1]; if (!sec.explore) sec.promo = true; }
     slots.push(...ss);
   }
   const usedPost = new Set(), dayDress = {}, dayKind = {};
@@ -213,7 +228,15 @@ export function assignWeek(days, ranked, { history = [], bad = [], today, shown 
     if (c.dress) { (dayDress[sl.date] = dayDress[sl.date] || new Set()).add(c.dress); dressWeek[c.dress] = (dressWeek[c.dress] || 0) + 1; }
     dayKind[sl.date + c.kind] = (dayKind[sl.date + c.kind] || 0) + 1;
   };
-  const order = [...slots].filter((x) => !x.explore).sort((a, b) => b.strength - a.strength);
+  // step-up tests first: a rising post that would otherwise sit in a weaker slot gets a strong one, once per 7 days
+  const isRising = (c) => rising.has(c.id) || (c.dress && rising.has("d:" + c.dress));
+  const testedRecently = (c) => tiers[c.id] && tiers[c.id].date >= addDays(today, -7);
+  const risers = ranked.filter((c) => isRising(c) && !testedRecently(c));
+  for (const sl of slots.filter((x) => x.promo).sort((a, b) => a.date.localeCompare(b.date))) {
+    const c = risers.find((x) => fits(x, sl, false));
+    if (c) { take(c, sl); sl.test = "step-up"; } else sl.promo = false;
+  }
+  const order = [...slots].filter((x) => !x.explore && !x.post).sort((a, b) => b.strength - a.strength);
   for (const relax of [false, true]) for (const sl of order) if (!sl.post) { const c = ranked.find((x) => fits(x, sl, relax)); if (c) take(c, sl); }
   const fresh = ranked.filter((c) => !shown[c.id]);                   // never shown as a story yet
   for (const sl of slots.filter((x) => x.explore)) {
@@ -258,14 +281,16 @@ export async function makePlan(context, { force = false } = {}) {
     const mx = Math.max(1e-9, ...Object.values(sc));
     days.push({ date, wd, weight: dayW[wd], slots: pickSlots(sc, n).map((time) => ({ time, s: (sc[+time.slice(0, 2)] || 0) / mx })) });
   }
-  const ranked = rankCandidates(await loadCandidates(today), { learn, tags, dressValue: dressValues(latest && latest.records, today), demand: demandMap(dmStats, tags), msgLearn, hot });
-  const week = assignWeek(days, ranked, { history, bad, today, shown: { ...(learn.media || {}), ...(msgLearn.media || {}) } });
+  const ranked = rankCandidates(await loadCandidates(today), { learn, tags, dressValue: dressValues(latest && latest.records, today), demand: demandMap(dmStats, tags), msgLearn, hot, tiers: await get("stories/tiers", {}), today });
+  const tiers = await get("stories/tiers", {});
+  const week = assignWeek(days, ranked, { history, bad, today, shown: { ...(learn.media || {}), ...(msgLearn.media || {}) },
+    rising: risingPosts(dmStats, tags, hot), tiers });
   const mine = week.filter((x) => x.date === today).sort((x, y) => x.time.localeCompare(y.time));
   const used = new Set(mine.map((x) => x.post && x.post.id));
   const backups = ranked.filter((c) => !used.has(c.id) && !new Set(bad).has(c.id)).slice(0, 6);
   const plan = {
     date: today, createdAt: new Date().toISOString(), paused: !!settings.paused,
-    slots: mine.map((x) => ({ time: x.time, media: slim(x.post) || null, state: x.post ? "planned" : "empty", strength: Number(x.strength.toFixed(2)), explore: !!x.explore })),
+    slots: mine.map((x) => ({ time: x.time, media: slim(x.post) || null, state: x.post ? "planned" : "empty", strength: Number(x.strength.toFixed(2)), explore: !!x.explore, test: x.test || null })),
     week: week.map((x) => ({ date: x.date, time: x.time, post: x.post && x.post.id, strength: Number(x.strength.toFixed(2)), explore: !!x.explore })),
     backups: backups.map(slim),
   };
@@ -334,7 +359,10 @@ export async function tick(context, now = new Date()) {
         s.state = "failed"; s.error = (s.errors || []).at(-1);
         for (const p of people) { try { await send(p.chat_id, `⚠️ Сторис в ${s.time} не подготовлена. Ответ Instagram: ${s.error}`); } catch {} }
       }
-      if (s.state === "notified") { s.notifiedAt = now.toISOString(); s.msgs = []; for (const p of people) { try { s.msgs.push({ chat: p.chat_id, id: await preview(p.chat_id, s, plan.date, i) }); } catch {} } }
+      changed = true;
+    } else if (s.state === "notified" && !s.msgs && mins <= TELL_MIN + 1) {
+      s.notifiedAt = now.toISOString(); s.msgs = [];
+      for (const p of people) { try { s.msgs.push({ chat: p.chat_id, id: await preview(p.chat_id, s, plan.date, i) }); } catch {} }
       changed = true;
     } else if (s.state === "notified") {
       // Instagram processes the file between the preview and the posting time. Check every tick;
@@ -378,6 +406,7 @@ export async function tick(context, now = new Date()) {
             const bad = (await st.get("stories/bad", { type: "json" })) || [];
             bad.push(s.media.id); await st.setJSON("stories/bad", [...new Set(bad)]);
             for (const m of s.msgs || []) await setCaption(m.chat, m.id, `⚠️ Сторис в ${s.time} не опубликована. Ответ Instagram: ${String(why).slice(0, 120)}`);
+            if (!(s.msgs || []).length) for (const p of people) { try { await send(p.chat_id, `⚠️ Сторис в ${s.time} не опубликована. Ответ Instagram: ${String(why).slice(0, 120)}`); } catch {} }
           }
         }
       } catch (e) { s.error = String(e.message).slice(0, 200); }
@@ -471,6 +500,18 @@ export async function learnFromStories(context) {
       }
       if (results.length) days.push({ date: y, reaches, msgs: results.map((r) => r.msgs) });
       await st.setJSON("stories/msg-learn", ML);
+      // step-up tests: passed if the story brought at least as many messages as an average story of the strong slots
+      const tiers = (await st.get("stories/tiers", { type: "json" })) || {};
+      const strongAvg = (() => { const xs = pubs.filter((x) => x.strength >= 1).map((x) => x.outcome && x.outcome.msgs).filter((v) => v != null);
+        const all = ML.all && ML.all.n ? ML.all.msgs / ML.all.n : 0; return xs.length >= 2 ? xs.reduce((a, b) => a + b, 0) / xs.length : all; })();
+      for (const s of pubs.filter((x) => x.test === "step-up" && x.outcome)) {
+        const pass = s.outcome.msgs >= strongAvg && s.outcome.msgs > 0;
+        tiers[s.media.id] = { date: y, result: pass ? "pass" : "fail", msgs: s.outcome.msgs, bar: Number(strongAvg.toFixed(2)) };
+        (plan.changes = plan.changes || []).push(pass
+          ? `⬆️ Тест «сильный слот» пройден: пост в ${s.time} принёс ${s.outcome.msgs} переп. (норма сильного слота ${strongAvg.toFixed(1)}) — остаётся в сильных слотах 14 дней`
+          : `↩️ Тест «сильный слот» не пройден: пост в ${s.time} — ${s.outcome.msgs} переп. (норма ${strongAvg.toFixed(1)}) — дальше по своим результатам`);
+      }
+      await st.setJSON("stories/tiers", tiers);
       await st.setJSON("stories/review", { date: y, text: reviewText(plan, results, ML, plan.changes || []) });
     } catch (e) { if (reaches.length) days.push({ date: y, reaches }); }
     plan.learned = true;
