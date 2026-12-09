@@ -179,6 +179,49 @@ export async function onlineFollowers() {
   } catch { return {}; }
 }
 // ---------- plan, tick, reject ----------
+// ---------- the week: best posts into the strongest day-hours ----------
+// Day strength = when clients write in DMs on that weekday (half) + the usual story count of that day (half), 1.0 = average.
+export function dayWeights(dmStats = {}, msgLearn = {}) {
+  const base = Object.fromEntries(Object.entries(BASE_COUNT).map(([w, n]) => [w, n]));
+  const meanB = Object.values(base).reduce((a, b) => a + b, 0) / 7;
+  const tot = {}; for (const [w, o] of Object.entries((dmStats && dmStats.wdh) || {})) tot[w] = Object.values(o).reduce((a, b) => a + b, 0);
+  const meanD = Object.values(tot).reduce((a, b) => a + b, 0) / 7;
+  const out = {};
+  for (let w = 0; w < 7; w++) out[w] = meanD > 0 ? 0.5 * (tot[w] || 0) / meanD + 0.5 * base[w] / meanB : base[w] / meanB;
+  return out;
+}
+// Rank matching: every slot of the next 7 days gets a strength (day strength × hour strength); the strongest slot
+// gets the best post, the next strongest the next best, and so on — so a top dress is not "spent" on a weak Tuesday
+// morning and a weak post never takes a Saturday evening. One slot a day (the middle one) is kept for a post that
+// has never been shown as a story, so the system keeps discovering. Rules: a post once in 14 days, a dress once a day
+// and at most 3 times in 7 days, one format at most 60% of a day.
+export function assignWeek(days, ranked, { history = [], bad = [], today, shown = {} }) {
+  const badSet = new Set(bad), recent = new Set(history.filter((h) => h.date >= addDays(today, -REPEAT_DAYS)).map((h) => h.mediaId));
+  const dressWeek = {}; history.filter((h) => h.date >= addDays(today, -6) && h.dressId).forEach((h) => { dressWeek[h.dressId] = (dressWeek[h.dressId] || 0) + 1; });
+  const slots = [];
+  for (const d of days) {
+    const ss = d.slots.map((x) => ({ date: d.date, time: x.time, strength: d.weight * (0.5 + 0.5 * x.s), n: d.slots.length }));
+    if (ss.length >= 3) { const mid = [...ss].sort((a, b) => a.strength - b.strength)[Math.floor(ss.length / 2)]; mid.explore = true; }
+    slots.push(...ss);
+  }
+  const usedPost = new Set(), dayDress = {}, dayKind = {};
+  const fits = (c, sl, relax) => !usedPost.has(c.id) && !badSet.has(c.id) && (relax || !recent.has(c.id))
+    && !(c.dress && ((dayDress[sl.date] || new Set()).has(c.dress) || (dressWeek[c.dress] || 0) >= 3))
+    && ((dayKind[sl.date + c.kind] || 0) < Math.ceil(sl.n * 0.6));
+  const take = (c, sl) => {
+    sl.post = c; usedPost.add(c.id);
+    if (c.dress) { (dayDress[sl.date] = dayDress[sl.date] || new Set()).add(c.dress); dressWeek[c.dress] = (dressWeek[c.dress] || 0) + 1; }
+    dayKind[sl.date + c.kind] = (dayKind[sl.date + c.kind] || 0) + 1;
+  };
+  const order = [...slots].filter((x) => !x.explore).sort((a, b) => b.strength - a.strength);
+  for (const relax of [false, true]) for (const sl of order) if (!sl.post) { const c = ranked.find((x) => fits(x, sl, relax)); if (c) take(c, sl); }
+  const fresh = ranked.filter((c) => !shown[c.id]);                   // never shown as a story yet
+  for (const sl of slots.filter((x) => x.explore)) {
+    const c = fresh.find((x) => fits(x, sl, false)) || ranked.find((x) => fits(x, sl, false)) || ranked.find((x) => fits(x, sl, true));
+    if (c) take(c, sl);
+  }
+  return slots;
+}
 export async function makePlan(context, { force = false } = {}) {
   const st = botStore(context), today = bakuToday(), key = `stories/plan/${today}`;
   const existing = await st.get(key, { type: "json" });
@@ -189,25 +232,41 @@ export async function makePlan(context, { force = false } = {}) {
     get("stories/hour-reach", {}), get("stories/learn", {}), get("tags", {}), get("stories/hour-reach-wd", {}), get("dm/stats", {})]);
   const [msgLearn, hotAll] = await Promise.all([get("stories/msg-learn", {}), get("stories/hot", {})]);
   const hot = Object.fromEntries(Object.entries(hotAll).filter(([, d]) => d >= addDays(today, -1)));
-  const wdNow = new Date(Date.UTC(...today.split("-").map((x, i) => (i === 1 ? x - 1 : +x)))).getUTCDay();
+  const wdOf = (d) => new Date(Date.UTC(...d.split("-").map((x, i) => (i === 1 ? x - 1 : +x)))).getUTCDay();
   const dmAll = dmStats.wdh ? Object.values(dmStats.wdh).reduce((acc, o) => { for (const [h, c] of Object.entries(o)) acc[h] = (acc[h] || 0) + c; return acc; }, {}) : null;
-  const dm = dmAll ? weekdayDm(dmAll, dmStats.wdh[wdNow] || {}) : DM_HOURS;
-  let reach = weekdayReach(storyReach, reachWd[wdNow] || {});
-  if (msgLearn.all && msgLearn.all.n >= 20) {                     // enough data: hours scored by MESSAGES per story on this weekday
-    const byH = {};
-    for (const [k, x] of Object.entries(msgLearn.wdh || {})) { const [w, h] = k.split(":"); if (+w === wdNow) byH[+h] = { sum: x.msgs * 100, n: x.n }; }
-    const allH = {};
-    for (const [k, x] of Object.entries(msgLearn.wdh || {})) { const h = +k.split(":")[1]; allH[h] = { sum: (allH[h] ? allH[h].sum : 0) + x.msgs * 100, n: (allH[h] ? allH[h].n : 0) + x.n }; }
-    reach = weekdayReach(allH, byH);
-  }
   const [online, latest] = await Promise.all([onlineFollowers(), loadLatest(context).catch(() => null)]);
-  const n = storiesCount(today, settings.countAdj || 0);
-  const times = pickSlots(scoreHours({ online, dm, storyReach: reach }), n);
+  // hour scores of one weekday: followers online + clients writing on THAT weekday + story results on THAT weekday
+  const hourScores = (wd) => {
+    const dm = dmAll ? weekdayDm(dmAll, dmStats.wdh[wd] || {}) : DM_HOURS;
+    let reach = weekdayReach(storyReach, reachWd[wd] || {});
+    if (msgLearn.all && msgLearn.all.n >= 20) {                   // enough data: hours scored by MESSAGES per story on this weekday
+      const byH = {}, allH = {};
+      for (const [k, x] of Object.entries(msgLearn.wdh || {})) {
+        const [w, h] = k.split(":").map(Number);
+        if (w === wd) byH[h] = { sum: x.msgs * 100, n: x.n };
+        allH[h] = { sum: (allH[h] ? allH[h].sum : 0) + x.msgs * 100, n: (allH[h] ? allH[h].n : 0) + x.n };
+      }
+      reach = weekdayReach(allH, byH);
+    }
+    return scoreHours({ online, dm, storyReach: reach });
+  };
+  // the next 7 days: how many stories, at which hours, how strong each day and hour is
+  const dayW = dayWeights(dmStats, msgLearn);
+  const days = [];
+  for (let k = 0; k < 7; k++) {
+    const date = addDays(today, k), wd = wdOf(date), sc = hourScores(wd), n = storiesCount(date, settings.countAdj || 0);
+    const mx = Math.max(1e-9, ...Object.values(sc));
+    days.push({ date, wd, weight: dayW[wd], slots: pickSlots(sc, n).map((time) => ({ time, s: (sc[+time.slice(0, 2)] || 0) / mx })) });
+  }
   const ranked = rankCandidates(await loadCandidates(today), { learn, tags, dressValue: dressValues(latest && latest.records, today), demand: demandMap(dmStats, tags), msgLearn, hot });
-  const { chosen, backups } = pickPosts(ranked, { history, bad, today, n });
+  const week = assignWeek(days, ranked, { history, bad, today, shown: { ...(learn.media || {}), ...(msgLearn.media || {}) } });
+  const mine = week.filter((x) => x.date === today).sort((x, y) => x.time.localeCompare(y.time));
+  const used = new Set(mine.map((x) => x.post && x.post.id));
+  const backups = ranked.filter((c) => !used.has(c.id) && !new Set(bad).has(c.id)).slice(0, 6);
   const plan = {
     date: today, createdAt: new Date().toISOString(), paused: !!settings.paused,
-    slots: times.map((time, i) => ({ time, media: slim(chosen[i]) || null, state: chosen[i] ? "planned" : "empty" })),
+    slots: mine.map((x) => ({ time: x.time, media: slim(x.post) || null, state: x.post ? "planned" : "empty", strength: Number(x.strength.toFixed(2)), explore: !!x.explore })),
+    week: week.map((x) => ({ date: x.date, time: x.time, post: x.post && x.post.id, strength: Number(x.strength.toFixed(2)), explore: !!x.explore })),
     backups: backups.map(slim),
   };
   await st.setJSON(key, plan);

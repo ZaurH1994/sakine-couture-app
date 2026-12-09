@@ -327,6 +327,19 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
     auto = slots.filter((x) => x.source === "auto");
     while (auto.length > autoNeed) { const s = auto.find((x) => x.role === "challenger") || auto[auto.length - 1]; await pause(s, `Место «${short(s.name)}» занято выбранным постом`); auto = slots.filter((x) => x.source === "auto"); }
     const free = () => cands.filter((c) => !inUse().has(c.post));
+    // the main place is empty (main ad tired or stopped): a trial ad already doing well (5+ conversations, at or below
+    // the average cost) is promoted instead of bringing back an older post
+    if (!auto.some((x) => x.role === "champion")) {
+      const t = auto.find((x) => x.role === "challenger");
+      if (t) {
+        const r = await perfSince(t.adId, t.started, yesterday).catch(() => ({ spend: 0, conv: 0 }));
+        if (r.conv >= 5 && r.spend / r.conv <= avg) {
+          t.role = "champion"; t.started = today;
+          changes.push(`🏆 «${short(t.name)}» (проба: $${(r.spend / r.conv).toFixed(2)} за переписку) становится главным`);
+        }
+      }
+      auto = slots.filter((x) => x.source === "auto");
+    }
     if (auto.length < autoNeed && !auto.some((x) => x.role === "champion")) {
       const best = rankProven(free(), hist.byPost, avg)[0] || rankPotential(free(), hist.byPost, avg, S, today)[0];
       if (best) await fill(best, "champion");
