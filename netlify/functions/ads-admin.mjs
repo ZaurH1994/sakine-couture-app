@@ -4,6 +4,7 @@ import { json, checkKey } from "../lib/common.mjs";
 import { botStore } from "../lib/telegram.mjs";
 import { getSettings, saveSettings, manage, log } from "../lib/ads.mjs";
 import { writer, setupCampaign, pauseOldCampaigns } from "../lib/ads-write.mjs";
+import { zernioOn } from "../lib/zernio.mjs";
 
 export default async (req, context) => {
   const denied = checkKey(req, "write");
@@ -22,7 +23,7 @@ export default async (req, context) => {
       return json((await st.get("ads/season", { type: "json" })) || { events: [] });
     }
     const action = url.searchParams.get("action") || "status";
-    if (action === "status") return json(await getSettings(st));
+    if (action === "status") return json({ ...(await getSettings(st)), zernioConnected: zernioOn() });
     if (action === "dry") return json(await manage(context, writer, { dry: true }));
     if (action === "run") return json(await manage(context, writer));
     if (action === "live") return json(await saveSettings(st, { appLive: url.searchParams.get("on") !== "0" }));
