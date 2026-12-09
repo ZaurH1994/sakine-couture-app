@@ -264,11 +264,11 @@ export async function manage(context, creator, { dry = false } = {}) {
   let perSet = { [sets[0]]: Math.max(MIN_DAILY, daily) };
   if (split) {
     try {
-      const { shares } = await budgetShares(S, today, L.cpc || 1.5);
+      const { shares, equal } = await budgetShares(S, today, L.cpc || 1.5);
       perSet = Object.fromEntries(sets.map((id) => [id, Math.max(1.5, Math.round(daily * (shares[id] ?? 0.5) * 100) / 100)]));
       const names = (id) => (S.slots || []).filter((x) => (x.adset || S.adsetId) === id).map((x) => `«${x.name}»`).join(", ");
-      const txt = sets.map((id) => `${names(id)} $${perSet[id].toFixed(2)}`).join(" · ");
-      if (txt !== S.lastSplitText) { changes.push(`💰 Бюджет по результатам: ${txt}`); S.lastSplitText = txt; }
+      const txt = sets.map((id) => `${names(id)} $${perSet[id].toFixed(2)}`).join(" · ") + (equal ? ` (${equal})` : " (по результатам)");
+      if (txt !== S.lastSplitText) { changes.push(`💰 Бюджет: ${txt}`); S.lastSplitText = txt; }
     } catch { perSet = Object.fromEntries(sets.map((id) => [id, Math.round(daily / 2 * 100) / 100])); }
   }
   const mainBudget = perSet[sets[0]];
@@ -287,7 +287,7 @@ export async function manage(context, creator, { dry = false } = {}) {
   if (!dry) {
     await saveSettings(st, { slots: S.slots || [], activeAds: S.activeAds || [], adPosts: S.adPosts || {}, adsetsInUse: S.adsetsInUse, adset2Id: S.adset2Id || null,
       pending: S.pending || null, queue: S.queue || [], tried: S.tried || {}, extendedOn: S.extendedOn || null, remindedFor: S.remindedFor || null,
-      lastRun: today, lastDaily: daily, learn: L, brake: null, lastSplitText: S.lastSplitText || null, perSet: split ? perSet : null });
+      equalUntil: S.equalUntil || null, lastRun: today, lastDaily: daily, learn: L, brake: null, lastSplitText: S.lastSplitText || null, perSet: split ? perSet : null });
     for (const c of changes) await log(st, c);
   }
   return { spent, daily, perAdset: mainBudget, perSet, adsets: S.adsetsInUse, slots: S.slots, changes, learn: L };
