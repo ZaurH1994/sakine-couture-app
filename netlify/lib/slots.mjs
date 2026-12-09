@@ -140,6 +140,7 @@ export function rankPotential(cands, hist, avg, S, today) {
       let s = eff(h.spend, h.conv, avg);                                                      // evidence first
       if (medOrg && c.organic) s += Math.max(-0.1, Math.min(0.1, 0.1 * (c.organic / medOrg - 1)));  // reactions per person reached
       s += Math.min(0.1, 0.05 * (c.demand || 0));                                             // clients asked about it in DMs
+      if (c.story) s += Math.max(-0.1, Math.min(0.15, 0.15 * (c.story - 1)));                // free test: messages it brought as a STORY
       if (h.spend < 2 * avg) s += 0.05;                                                       // barely tested: give it a chance
       return { ...c, score: s };
     })
@@ -193,6 +194,13 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
       }
     } catch {}
   }
+  // free pre-test: every post also runs as a story; messages per story (vs the average story) feed the choice of trials
+  try {
+    const { msgRate } = await import("./story-outcomes.mjs");
+    const ML = (await st.get("stories/msg-learn", { type: "json" })) || {};
+    const avgStory = ML.all && ML.all.n ? ML.all.msgs / ML.all.n : 0;
+    if (avgStory > 0) for (const c of cands) if ((ML.media || {})[c.post]) c.story = msgRate(ML, "media", c.post) / avgStory;
+  } catch {}
   // one agreed name: the app's dress name wherever the post is linked to a dress
   const named = await dressNamer(context).catch(() => (p, f) => f);
   for (const c of cands) c.name = named(c.post, c.name);
@@ -260,9 +268,12 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
   if (shouldRun) {
     // 4a) challenger finished its trial?
     const ch = auto.find((x) => x.role === "challenger"), champ = auto.find((x) => x.role === "champion");
-    if (ch && ch.started <= addDays(today, -CHALLENGE_DAYS)) {
+    // a trial ends as soon as there is enough evidence (from day 3: 8+ conversations or the cost of ~8), else at day 7
+    // (if Meta spent too little: up to day 14) — so more posts get tested each month
+    if (ch && ch.started <= addDays(today, -3)) {
       const a = await perfSince(ch.adId, ch.started, yesterday);
-      const enough = a.spend >= 4 * avg || ch.started <= addDays(today, -CHALLENGE_MAX);
+      const enough = a.conv >= 8 || a.spend >= Math.max(6, 8 * avg)
+        || (ch.started <= addDays(today, -CHALLENGE_DAYS) && a.spend >= 4 * avg) || ch.started <= addDays(today, -CHALLENGE_MAX);
       if (enough) {
         const b = champ ? await perfSince(champ.adId, ch.started, yesterday) : { spend: 0, conv: 0 };
         // compare level AND direction: a challenger that is clearly improving faster gets more time, not a stop

@@ -3,7 +3,7 @@
 import { botStore, send, bakuToday, addDays, getPeople } from "../lib/telegram.mjs";
 import { graph, IG_USER_ID } from "../lib/meta.mjs";
 import { learnFromStories, makePlan, yesterdayStories, loadCandidates } from "../lib/stories.mjs";
-import { kpis, kpiText } from "../lib/kpi.mjs";
+import { kpis, kpiText, periodText } from "../lib/kpi.mjs";
 
 const AD_ACCOUNT = "act_595503193240347";
 const MSG = "onsite_conversion.messaging_conversation_started_7d";
@@ -15,7 +15,11 @@ export async function morningReport(context) {
   try { await learnFromStories(context); } catch {}
   try {
     const k = await kpis(context, today);
-    L.push(kpiText(k), "");
+    L.push(kpiText(k));
+    const wdNow = new Date(Date.UTC(+today.slice(0, 4), +today.slice(5, 7) - 1, +today.slice(8, 10))).getUTCDay();
+    if (wdNow === 1) L.push(periodText(k, "week"));                 // Mondays: the past week in absolute numbers
+    if (today.slice(8) === "01") L.push(periodText(k, "month"));     // 1st: the past month in absolute numbers
+    L.push("");
     // daily record of the 4 KPIs (for the trend and, later, the website dashboard) — never overwritten
     const hist = (await st.get("kpi/daily", { type: "json" })) || {};
     if (!hist[today]) { hist[today] = k; await st.setJSON("kpi/daily", hist); }

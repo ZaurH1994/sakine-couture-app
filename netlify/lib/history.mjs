@@ -25,3 +25,5 @@ export const BASELINE = {
 };
 // cost per conversation $1.66 · 3.2 conversations a day · 10 bookings / 1630 ₼ a month · 4.7 ₼ per 1 ₼ of ads
 export const NEW_SINCE = "2026-12-08";                  // the new system started
+// September: 10 bookings made from 107 ad conversations → 9.3 bookings per 100 conversations
+export const BASELINE_SEP_CONVERSATIONS = 107;

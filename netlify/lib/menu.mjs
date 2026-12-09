@@ -265,7 +265,8 @@ export async function route(text, context, chatId) {
     case "📣 Реклама": return { text: "📣 <b>Реклама</b> — выберите раздел 👇", menu: "ads" };
     case "📸 Сторис": return { text: "📸 <b>Сторис</b> — выберите раздел 👇", menu: "stories" };
     case "📊 Статистика": return { text: "📊 <b>Статистика</b> — выберите раздел 👇", menu: "stats" };
-    case "🎯 KPI": { const { kpis, kpiText } = await import("./kpi.mjs"); return { text: kpiText(await kpis(context, today)), menu: "stats" }; }
+    case "🎯 KPI": { const { kpis, kpiText, periodText } = await import("./kpi.mjs"); const k = await kpis(context, today);
+      return { text: [kpiText(k), "", periodText(k, "week"), "", periodText(k, "month")].join("\n"), menu: "stats" }; }
     case "💬 Клиентки": return { text: "💬 <b>Клиентки</b> — данные Директа обновляются каждый час 👇", menu: "clients" };
     case "⚙️ Настройки": return { text: "⚙️ <b>Настройки</b> 👇", menu: "settings" };
 
