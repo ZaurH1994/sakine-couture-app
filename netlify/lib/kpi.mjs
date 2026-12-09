@@ -22,7 +22,7 @@ const B = {
   costPerBooking: BASELINE.spendAzn / BASELINE.bookings,
 };
 export const baselineKpi = B;
-const BR = Object.fromEntries(Object.entries(BASELINE_ROLES).map(([k, v]) => [k, { cpc: v.spendUsd / v.conversations, perDay: v.conversations / v.days }]));
+const BR = Object.fromEntries(Object.entries(BASELINE_ROLES).map(([k, v]) => [k, { cpc: v.spendUsd / v.conversations, perDay: v.conversations / v.days, spendPerDay: v.spendUsd / v.days }]));
 
 // results split by role: main ad vs second ad (trial / runner-up / the owner's second post), day by day
 export async function roleSplit(context, since, until) {
@@ -112,8 +112,12 @@ export function kpiText(k) {
       + ` · за ${k.counts.wDays} дн <b>${k.counts.w}</b> (было бы ${Math.round(k.perDay.base * k.counts.wDays)})${pct(k.counts.w, k.perDay.base * k.counts.wDays, false)}`,
     `2️⃣ Переписок в день: вчера ${k.perDay.y} · 7 дн ${k.perDay.w == null ? "—" : k.perDay.w.toFixed(1)} · месяц <b>${k.perDay.m == null ? "—" : k.perDay.m.toFixed(1)}</b> — было ${k.perDay.base.toFixed(1)} (в дни с рекламой)${pct(k.perDay.m, k.perDay.base, false)} · расход в день ${k.perDay.spendPerDay == null ? "—" : "$" + k.perDay.spendPerDay.toFixed(2)} — было $${(BASELINE.spendUsd / BASELINE.days).toFixed(2)}`,
     ...(k.roles ? [
-      `   🏆 Главное (7 дн): ${usd(k.roles.main.cpc)} за переписку${pct(k.roles.main.cpc, k.roles.main.base.cpc, true)} · сообщений ${k.roles.main.conv} (${k.roles.main.perDay == null ? "—" : k.roles.main.perDay.toFixed(1)} в день)${pct(k.roles.main.perDay, k.roles.main.base.perDay, false)} — было ${usd(k.roles.main.base.cpc)} и ${k.roles.main.base.perDay.toFixed(1)} в день`,
-      `   🥈 Второе (7 дн): ${usd(k.roles.second.cpc)} за переписку${pct(k.roles.second.cpc, k.roles.second.base.cpc, true)} · сообщений ${k.roles.second.conv} (${k.roles.second.perDay == null ? "—" : k.roles.second.perDay.toFixed(1)} в день)${pct(k.roles.second.perDay, k.roles.second.base.perDay, false)} — было ${usd(k.roles.second.base.cpc)} и ${k.roles.second.base.perDay.toFixed(1)} в день`,
+      // messages per day depend on how much money the ad got that day, so the fair comparison is also shown:
+      // messages per $1 (and the money per day that produced them)
+      `   🏆 Главное (7 дн): ${usd(k.roles.main.cpc)} за переписку${pct(k.roles.main.cpc, k.roles.main.base.cpc, true)} · сообщений ${k.roles.main.conv} (${k.roles.main.perDay == null ? "—" : k.roles.main.perDay.toFixed(1)} в день при $${k.roles.main.days ? (k.roles.main.spend / k.roles.main.days).toFixed(2) : "0"}/день) — было ${k.roles.main.base.perDay.toFixed(1)} в день при $${k.roles.main.base.spendPerDay.toFixed(2)}/день · на $1: <b>${k.roles.main.spend ? (k.roles.main.conv / k.roles.main.spend).toFixed(1) : "—"}</b> сообщ. (было ${(1 / k.roles.main.base.cpc).toFixed(1)})${pct(k.roles.main.spend ? k.roles.main.conv / k.roles.main.spend : null, 1 / k.roles.main.base.cpc, false)}`,
+      // messages per day depend on how much money the ad got that day, so the fair comparison is also shown:
+      // messages per $1 (and the money per day that produced them)
+      `   🥈 Второе (7 дн): ${usd(k.roles.second.cpc)} за переписку${pct(k.roles.second.cpc, k.roles.second.base.cpc, true)} · сообщений ${k.roles.second.conv} (${k.roles.second.perDay == null ? "—" : k.roles.second.perDay.toFixed(1)} в день при $${k.roles.second.days ? (k.roles.second.spend / k.roles.second.days).toFixed(2) : "0"}/день) — было ${k.roles.second.base.perDay.toFixed(1)} в день при $${k.roles.second.base.spendPerDay.toFixed(2)}/день · на $1: <b>${k.roles.second.spend ? (k.roles.second.conv / k.roles.second.spend).toFixed(1) : "—"}</b> сообщ. (было ${(1 / k.roles.second.base.cpc).toFixed(1)})${pct(k.roles.second.spend ? k.roles.second.conv / k.roles.second.spend : null, 1 / k.roles.second.base.cpc, false)}`,
     ] : []),
     `3️⃣ Брони на 100 переписок: 7 дн ${k.conversion.w == null ? "—" : k.conversion.w.toFixed(1)} · месяц <b>${k.conversion.m == null ? "—" : k.conversion.m.toFixed(1)}</b> — было ${k.conversion.base.toFixed(1)}${k.conversion.wDays >= 7 ? pct(k.conversion.m, k.conversion.base, false) : " (сравнение с 7-го дня)"}`,
     `4️⃣ Отдача рекламы: <b>${k.roas.m == null ? "—" : k.roas.m.toFixed(1) + " ₼"}</b> выручки на 1 ₼ рекламы — было ${k.roas.base.toFixed(1)} ₼${k.bookings.days >= 7 ? pct(k.roas.m, k.roas.base, false) : " (сравнение с 7-го дня)"}`
