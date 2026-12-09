@@ -14,7 +14,7 @@ export const MSG = "onsite_conversion.messaging_conversation_started_7d";
 export const DEFAULT_CAP = 260;
 const MIN_DAILY = 3, SPLIT_MIN = 5;   // two ad sets need at least $5/day together (Meta minimum per ad set)
 // Spend weights by weekday (Sun..Sat), from when clients write most (Fri, Sat, Mon).
-const WEIGHT = { 0: 1.0, 1: 1.25, 2: 0.85, 3: 0.85, 4: 1.0, 5: 1.25, 6: 1.25 };
+const WEIGHT = { 0: 1.25, 1: 1.25, 2: 0.85, 3: 0.85, 4: 1.0, 5: 1.25, 6: 1.25 };   // strong: Fri, Sat, Sun, Mon
 const num = (x) => parseFloat(x) || 0;
 const wd = (iso) => new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10))).getUTCDay();
 export const isBlockedCreate = (e) => /development mode|does not have the capability|must be in public/i.test(String(e && e.message));
@@ -272,6 +272,16 @@ export async function manage(context, creator, { dry = false } = {}) {
     } catch { perSet = Object.fromEntries(sets.map((id) => [id, Math.round(daily / 2 * 100) / 100])); }
   }
   const mainBudget = perSet[sets[0]];
+  // today's plan per dress: budget and the reason (shown at 09:00)
+  try {
+    const why = (s) => s.source === "owner" ? `выбор владелицы до ${human(s.until)}`
+      : s.role === "champion" ? "главное: самые дешёвые переписки"
+      : s.role === "runnerup" ? `второе по результатам (бывшее главное), до ${human(s.until)}` : `проба с ${human(s.started)}: проверяем, не лучше ли главного`;
+    const shared = sets.length === 1;
+    S.todayPlan = (S.slots || []).map((s) => ({ name: s.name, role: s.role, source: s.source, why: why(s),
+      budget: shared ? null : perSet[s.adset || S.adsetId] }));
+    S.todayPlanNote = shared ? `оба объявления в общем бюджете $${perSet[sets[0]].toFixed(2)} — Meta делит его сама` : (S.lastSplitText || "").replace(/^.*\(/, "(");
+  } catch {}
   if (shouldRun && daily > 0 && !dry) {
     for (const id of split ? sets : [sets[0]]) await creator.setDailyBudget(id, perSet[id]);
     for (const id of [S.adsetId, S.adset2Id].filter(Boolean)) {
@@ -285,9 +295,14 @@ export async function manage(context, creator, { dry = false } = {}) {
   if (shouldRun) { try { const t = await audienceReview(st, S, creator, today, { dry }); if (t) changes.push("👥 " + t); } catch (e) { changes.push("⚠️ аудитория не проверена: " + String(e.message).slice(0, 80)); } }
 
   if (!dry) {
+    try {
+      const roles = (await st.get("ads/roles", { type: "json" })) || {};
+      roles[today] = Object.fromEntries((S.slots || []).map((s) => [s.adId, s.role === "champion" ? "main" : "second"]));
+      const keep = Object.keys(roles).sort().slice(-180); await st.setJSON("ads/roles", Object.fromEntries(keep.map((k) => [k, roles[k]])));
+    } catch {}
     await saveSettings(st, { slots: S.slots || [], activeAds: S.activeAds || [], adPosts: S.adPosts || {}, adsetsInUse: S.adsetsInUse, adset2Id: S.adset2Id || null,
       pending: S.pending || null, queue: S.queue || [], tried: S.tried || {}, extendedOn: S.extendedOn || null, remindedFor: S.remindedFor || null,
-      equalUntil: S.equalUntil || null, lastRun: today, lastDaily: daily, learn: L, brake: null, lastSplitText: S.lastSplitText || null, perSet: split ? perSet : null });
+      equalUntil: S.equalUntil || null, todayPlan: S.todayPlan || [], todayPlanNote: S.todayPlanNote || "", noMove: S.noMove || {}, lastRun: today, lastDaily: daily, learn: L, brake: null, lastSplitText: S.lastSplitText || null, perSet: split ? perSet : null });
     for (const c of changes) await log(st, c);
   }
   return { spent, daily, perAdset: mainBudget, perSet, adsets: S.adsetsInUse, slots: S.slots, changes, learn: L };
@@ -306,7 +321,30 @@ export async function guard(context, creator, { now = new Date() } = {}) {
     if (c.status === "ACTIVE") { await creator.setStatus(S.campaignId, "PAUSED"); await log(st, `Лимит $${S.monthlyCap} достигнут ($${spent.toFixed(2)}) — пауза до 1-го числа`); }
     return "paused at limit";
   }
+  // payment or account problem (card declined, account disabled): ads stop by themselves — tell the owner once a day
+  try {
+    const acc = await graph(AD_ACCOUNT, { fields: "account_status,disable_reason" });
+    if (acc.account_status !== 1 && S.accountAlertOn !== today) {
+      for (const p of await getPeople(st)) { try { await send(p.chat_id, `⚠️ Рекламный аккаунт Meta не работает (статус ${acc.account_status}${acc.disable_reason ? ", причина " + acc.disable_reason : ""}). Чаще всего это оплата: проверьте карту в Meta → Платежи. Реклама сейчас не показывается.`); } catch {} }
+      await saveSettings(st, { accountAlertOn: today });
+      await log(st, "Рекламный аккаунт не активен — отправлено предупреждение");
+    }
+  } catch {}
   if (S.paused || !S.adsetId) return `ok $${spent.toFixed(2)} / $${S.monthlyCap}`;
+  // trial clearly better than the main ad already today? switch now (the full decision runs, at most once a day)
+  try {
+    const ch = (S.slots || []).find((x) => x.source === "auto" && x.role === "challenger"), cm = (S.slots || []).find((x) => x.source === "auto" && x.role === "champion");
+    if (ch && cm && S.switchCheckedOn !== today && ch.started <= addDays(today, -1)) {
+      const q = (id) => graph(`${id}/insights`, { fields: "spend,actions", time_range: JSON.stringify({ since: ch.started, until: today }) }).then((j) => (j.data && j.data[0]) || {});
+      const [a, b] = await Promise.all([q(ch.adId), q(cm.adId)]);
+      const avg = (S.learn && S.learn.cpc) || 1.5, { eff } = await import("./slots.mjs");
+      if (conv(a) >= 5 && eff(num(a.spend), conv(a), avg) > 1.05 * eff(num(b.spend), conv(b), avg)) {
+        await saveSettings(st, { switchCheckedOn: today });
+        const r = await manage(context, creator);
+        for (const p of await getPeople(st)) { try { await send(p.chat_id, "📣 <b>Реклама</b>\n" + (r.changes || []).filter((c) => /🏆|💰/.test(c)).join("\n")); } catch {} }
+      }
+    }
+  } catch {}
   const hour = (now.getUTCHours() + 4) % 24, L = S.learn || {}, avg = L.cpc || 2;
   let want = "ACTIVE", why = "";
   if ((L.weakHours || []).includes(hour)) { want = "PAUSED"; why = "слабый час"; }

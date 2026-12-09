@@ -7,7 +7,8 @@
 import { graph } from "./meta.mjs";
 import { AD_ACCOUNT, conv } from "./ads.mjs";
 import { addDays, loadLatest } from "./telegram.mjs";
-import { BASELINE, NEW_SINCE, BASELINE_SEP_CONVERSATIONS } from "./history.mjs";
+import { BASELINE, NEW_SINCE, BASELINE_SEP_CONVERSATIONS, BASELINE_ROLES } from "./history.mjs";
+import { botStore } from "./telegram.mjs";
 
 const AZN = 1.7;
 const num = (x) => parseFloat(x) || 0;
@@ -21,6 +22,26 @@ const B = {
   costPerBooking: BASELINE.spendAzn / BASELINE.bookings,
 };
 export const baselineKpi = B;
+const BR = Object.fromEntries(Object.entries(BASELINE_ROLES).map(([k, v]) => [k, { cpc: v.spendUsd / v.conversations, perDay: v.conversations / v.days }]));
+
+// results split by role: main ad vs second ad (trial / runner-up / the owner's second post), day by day
+export async function roleSplit(context, since, until) {
+  const st = botStore(context);
+  const roles = (await st.get("ads/roles", { type: "json" }).catch(() => null)) || {};
+  // days before roles were recorded: today's roles from the ad settings
+  const S = (await st.get("ads/settings", { type: "json" }).catch(() => null)) || {};
+  const nowRoles = Object.fromEntries((S.slots || []).map((x) => [x.adId, x.role === "champion" ? "main" : "second"]));
+  const j = await graph(`${AD_ACCOUNT}/insights`, { fields: "ad_id,spend,actions", level: "ad", time_increment: 1, limit: 500,
+    time_range: JSON.stringify({ since, until }) });
+  const out = { main: { spend: 0, conv: 0, days: new Set() }, second: { spend: 0, conv: 0, days: new Set() } };
+  const lastRoles = roles[Object.keys(roles).sort().pop()] || nowRoles;
+  for (const r of j.data || []) {
+    const role = ((roles[r.date_start] || lastRoles)[r.ad_id]) || "second";
+    const o = out[role]; o.spend += num(r.spend); o.conv += conv(r); if (num(r.spend) > 0) o.days.add(r.date_start);
+  }
+  for (const k of ["main", "second"]) { const o = out[k]; o.days = o.days.size; o.cpc = o.conv ? o.spend / o.conv : null; o.perDay = o.days ? o.conv / o.days : null; }
+  return out;
+}
 
 async function ads(since, until) {
   const j = await graph(`${AD_ACCOUNT}/insights`, { fields: "spend,actions", time_range: JSON.stringify({ since, until }) });
@@ -41,7 +62,12 @@ export async function kpis(context, today) {
   // periods never reach back before the new system started, so old days without ads do not blur the comparison
   const clip = (d) => (d < NEW_SINCE ? NEW_SINCE : d);
   const y = addDays(today, -1), w0 = clip(addDays(today, -6)), m0 = clip(today.slice(0, 8) + "01");
-  const [ay, aw, am, doc] = await Promise.all([ads(y, y), ads(w0, today), ads(m0, today), loadLatest(context).catch(() => null)]);
+  // "per day" figures use whole days only (today is still running)
+  const full = (a) => (a <= y ? a : null);
+  const [ay, aw, am, doc, rs, amc, awc] = await Promise.all([ads(y, y), ads(w0, today), ads(m0, today), loadLatest(context).catch(() => null),
+    full(w0) ? roleSplit(context, w0, y).catch(() => null) : null,
+    full(m0) ? ads(m0, y) : { spend: 0, conv: 0 }, full(w0) ? ads(w0, y) : { spend: 0, conv: 0 }]);
+  const mdFull = full(m0) ? days(m0, y) : 0, wdFull = full(w0) ? days(w0, y) : 0;
   const rec = doc && doc.records;
   const bm = bookingsIn(rec, m0, today), bw = bookingsIn(rec, w0, today);
   // the previous full week (Mon–Sun) and the previous month, for the weekly / monthly absolute comparison
@@ -54,11 +80,13 @@ export async function kpis(context, today) {
   const md = days(m0, today);
   return {
     cpc: { y: ay.conv ? ay.spend / ay.conv : null, w: aw.conv ? aw.spend / aw.conv : null, m: am.conv ? am.spend / am.conv : null, base: B.cpc },
-    perDay: { y: ay.conv, w: aw.conv / days(w0, today), m: am.conv / md, base: B.perDay },
+    perDay: { y: ay.conv, w: wdFull ? awc.conv / wdFull : null, m: mdFull ? amc.conv / mdFull : null, base: B.perDay,
+      spendPerDay: mdFull ? amc.spend / mdFull : null },
     bookings: { m: bm.n, revenue: bm.revenue, pace: bm.n * 30 / md, since: m0, days: md, base: B.bookingsMonth, baseRevenue: B.revenueMonth },
     roas: { m: am.spend ? bm.revenue / (am.spend * AZN) : null, base: B.roas,
       costPerBooking: bm.n ? am.spend * AZN / bm.n : null, baseCostPerBooking: B.costPerBooking },
     spend: { y: ay.spend, w: aw.spend, m: am.spend },
+    roles: rs ? { main: { ...rs.main, base: BR.main }, second: { ...rs.second, base: BR.second } } : null,
     // KPI 3 (daily): bookings per 100 conversations — do the messages turn into rentals? (7 days and month, rolling)
     conversion: { w: aw.conv ? 100 * bw.n / aw.conv : null, m: am.conv ? 100 * bm.n / am.conv : null, base: B.conversion, wDays: days(w0, today) },
     week: { from: lastMon, to: lastSun, n: bLW.n, revenue: bLW.revenue, spend: aLW.spend, conv: aLW.conv, partial: lastMon < NEW_SINCE,
@@ -78,7 +106,11 @@ export function kpiText(k) {
   return [
     `🎯 <b>KPI</b> (сравнение с ${BASELINE.label}, когда реклама шла по-старому)`,
     `1️⃣ Цена переписки: вчера ${usd(k.cpc.y)} · 7 дн ${usd(k.cpc.w)} · месяц <b>${usd(k.cpc.m)}</b> — было ${usd(k.cpc.base)}${pct(k.cpc.m, k.cpc.base, true)}`,
-    `2️⃣ Переписок в день: вчера ${k.perDay.y} · 7 дн ${k.perDay.w.toFixed(1)} · месяц <b>${k.perDay.m.toFixed(1)}</b> — было ${k.perDay.base.toFixed(1)}${pct(k.perDay.m, k.perDay.base, false)}`,
+    `2️⃣ Переписок в день: вчера ${k.perDay.y} · 7 дн ${k.perDay.w == null ? "—" : k.perDay.w.toFixed(1)} · месяц <b>${k.perDay.m == null ? "—" : k.perDay.m.toFixed(1)}</b> — было ${k.perDay.base.toFixed(1)} (в дни с рекламой)${pct(k.perDay.m, k.perDay.base, false)} · расход в день ${k.perDay.spendPerDay == null ? "—" : "$" + k.perDay.spendPerDay.toFixed(2)} — было $${(BASELINE.spendUsd / BASELINE.days).toFixed(2)}`,
+    ...(k.roles ? [
+      `   🏆 Главное (7 дн): ${usd(k.roles.main.cpc)} за переписку${pct(k.roles.main.cpc, k.roles.main.base.cpc, true)} · ${k.roles.main.perDay == null ? "—" : k.roles.main.perDay.toFixed(1)} в день${pct(k.roles.main.perDay, k.roles.main.base.perDay, false)} — было ${usd(k.roles.main.base.cpc)} и ${k.roles.main.base.perDay.toFixed(1)}`,
+      `   🥈 Второе (7 дн): ${usd(k.roles.second.cpc)} за переписку${pct(k.roles.second.cpc, k.roles.second.base.cpc, true)} · ${k.roles.second.perDay == null ? "—" : k.roles.second.perDay.toFixed(1)} в день${pct(k.roles.second.perDay, k.roles.second.base.perDay, false)} — было ${usd(k.roles.second.base.cpc)} и ${k.roles.second.base.perDay.toFixed(1)}`,
+    ] : []),
     `3️⃣ Брони на 100 переписок: 7 дн ${k.conversion.w == null ? "—" : k.conversion.w.toFixed(1)} · месяц <b>${k.conversion.m == null ? "—" : k.conversion.m.toFixed(1)}</b> — было ${k.conversion.base.toFixed(1)}${k.conversion.wDays >= 7 ? pct(k.conversion.m, k.conversion.base, false) : " (сравнение с 7-го дня)"}`,
     `4️⃣ Отдача рекламы: <b>${k.roas.m == null ? "—" : k.roas.m.toFixed(1) + " ₼"}</b> выручки на 1 ₼ рекламы — было ${k.roas.base.toFixed(1)} ₼${k.bookings.days >= 7 ? pct(k.roas.m, k.roas.base, false) : " (сравнение с 7-го дня)"}`
       + `${k.roas.costPerBooking != null ? ` · реклама на бронь ${k.roas.costPerBooking.toFixed(0)} ₼ (было ${k.roas.baseCostPerBooking.toFixed(0)} ₼)` : ""}`,

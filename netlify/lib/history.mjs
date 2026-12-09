@@ -19,11 +19,18 @@ export const FROZEN_MONTHS = { "2026-08": 118.70, "2026-09": 202.09, "2026-10": 
 // KPI baseline = the months with high ad investment before the new system (Aug + Sep 2026)
 export const BASELINE = {
   label: "авг–сен 2026",
-  spendUsd: 320.79, conversations: 193, days: 61,      // Meta: conversations started from ads
+  spendUsd: 320.79, conversations: 193, days: 32,      // Meta: conversations started from ads; ads ran on 32 of the
+                                                         // 61 days (stopped in between) — per day = per day WITH ads
   bookings: 10, revenueAzn: 1630, spendAzn: 343.55,      // app: bookings MADE in September (date from the booking id;
                                                          // entries typed in later for past rentals are left out)
 };
 // cost per conversation $1.66 · 3.2 conversations a day · 10 bookings / 1630 ₼ a month · 4.7 ₼ per 1 ₼ of ads
 export const NEW_SINCE = "2026-12-08";                  // the new system started
+// Main vs second ad before the new system (Aug–Sep, 32 days with ads; one ad on 20 days, 2–3 ads on 12 days).
+// "Main" = the ad with the biggest spend that day, "second" = the other ads.
+export const BASELINE_ROLES = {
+  main: { spendUsd: 296.07, conversations: 184, days: 32 },     // $1.61 per conversation, 5.75 a day
+  second: { spendUsd: 24.72, conversations: 9, days: 12 },      // $2.75 per conversation, 0.75 a day (days it ran)
+};
 // September: 10 bookings made from 107 ad conversations → 9.3 bookings per 100 conversations
 export const BASELINE_SEP_CONVERSATIONS = 107;

@@ -4,7 +4,7 @@ import { json } from "../lib/common.mjs";
 import { botStore, webhookSecret, send, tg } from "../lib/telegram.mjs";
 import { route, MENUS, isAllowed, tryInvite, handleTag, capAnswer, adPauseAnswer } from "../lib/menu.mjs";
 import { seasonAnswer } from "../lib/ads.mjs";
-import { reject } from "../lib/stories.mjs";
+import { reject, sharedByHand } from "../lib/stories.mjs";
 import { ownerCallback } from "../lib/slots.mjs";
 
 export default async (req, context) => {
@@ -28,6 +28,8 @@ export default async (req, context) => {
         try { await tg("editMessageReplyMarkup", { chat_id: chat, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }); } catch {}
         if (text) { try { await send(chat, "✅ " + text); } catch {} }
       }
+      const sh = /^shr:(\d{4}-\d{2}-\d{2}):(\d+)$/.exec(d);
+      if (sh) text = await sharedByHand(context, sh[1], Number(sh[2]));
       const m = /^rej:(\d{4}-\d{2}-\d{2}):(\d+)$/.exec(q.data || "");
       if (m) {
         text = await reject(context, m[1], Number(m[2]));
