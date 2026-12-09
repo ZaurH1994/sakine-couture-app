@@ -19,6 +19,7 @@ import { botStore, bakuToday, addDays, human, send, tg, getPeople, loadLatest } 
 import { loadCandidates, demandMap } from "./stories.mjs";
 import { AD_ACCOUNT, conv, getSettings, saveSettings, log } from "./ads.mjs";
 import { zernioOn } from "./zernio.mjs";
+import { OLD_CAMPAIGNS, FROZEN_POSTS } from "./history.mjs";
 // new ads can be created: after Meta verification (appLive) or through Zernio until then
 const canCreate = (S) => !!S.appLive || zernioOn();
 
@@ -39,7 +40,7 @@ const short = (s) => String(s || "").slice(0, 40);
 // ---------- what each post has done as an ad (all campaigns, last 180 days) ----------
 export async function postHistory(today) {
   const [ads, ins] = await Promise.all([
-    graph(`${AD_ACCOUNT}/ads`, { fields: "id,name,status,adset_id,creative{effective_instagram_media_id}", limit: 200 }),
+    graph(`${AD_ACCOUNT}/ads`, { fields: "id,name,status,adset_id,campaign_id,creative{effective_instagram_media_id}", limit: 200 }),
     graph(`${AD_ACCOUNT}/insights`, { fields: "ad_id,spend,actions", level: "ad", limit: 500,
       time_range: JSON.stringify({ since: addDays(today, -180), until: addDays(today, -1) }) }),
   ]);
@@ -47,9 +48,11 @@ export async function postHistory(today) {
   for (const a of ads.data || []) {
     const p = a.creative && a.creative.effective_instagram_media_id;
     if (!p) continue;
+    if (OLD_CAMPAIGNS.has(a.campaign_id)) continue;            // their results are in FROZEN_POSTS (campaigns deleted)
     postOf[a.id] = p;
     (adsByPost[p] = adsByPost[p] || []).push({ id: a.id, name: a.name, status: a.status, adset: a.adset_id });
   }
+  for (const [p, h] of Object.entries(FROZEN_POSTS)) byPost[p] = { spend: h.spend, conv: h.conv };
   for (const r of ins.data || []) {
     const p = postOf[r.ad_id]; if (!p) continue;
     const h = (byPost[p] = byPost[p] || { spend: 0, conv: 0 });
@@ -78,6 +81,15 @@ export function splitShares(rows) {          // rows: [{ key, eff, floor }]
   const sh = [a0, Math.min(a1, 0.75)];
   return Object.fromEntries(rows.map((r, i) => [r.key, Math.round(sh[i] * 1000) / 1000]));
 }
+// Equal split (50/50) for a short, clean comparison — chosen by judgement:
+//   a new pair of ads (either started in the last 3 days), the owner's new choice, too little evidence on both
+//   (fewer than 6 conversations together in 7 days), or a re-test window set when the main ad got clearly dearer.
+export function equalWindow(S, today, rows) {
+  if ((S.slots || []).some((s) => s.started && s.started > addDays(today, -3))) return "новая пара объявлений — 3 дня поровну";
+  if (S.equalUntil && S.equalUntil >= today) return "перепроверка: главное объявление подорожало — поровну до " + S.equalUntil;
+  if (rows.reduce((a, r) => a + (r.conv || 0), 0) < 6) return "пока мало переписок — поровну, чтобы честно сравнить";
+  return null;
+}
 export async function budgetShares(S, today, avg) {
   const bySet = {};
   for (const s of S.slots || []) (bySet[s.adset || S.adsetId] = bySet[s.adset || S.adsetId] || []).push(s);
@@ -93,7 +105,9 @@ export async function budgetShares(S, today, avg) {
     }
     rows.push({ key, eff: eff(spend, c, avg), floor, spend, conv: c });
   }
-  return { shares: splitShares(rows), rows };
+  const eq = equalWindow(S, today, rows);
+  if (eq && rows.length === 2) return { shares: Object.fromEntries(rows.map((r) => [r.key, 0.5])), rows, equal: eq };
+  return { shares: splitShares(rows), rows, equal: null };
 }
 
 // ---------- choosing ----------
@@ -247,6 +261,15 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
         } else await pause(ch, `🆕 Проба «${short(ch.name)}» окончена: ${cpc(a)} за переписку — не лучше главного, остановлен`);
       }
     }
+    // 4a+) the main ad's last 7 days clearly dearer (+30%) than its record → compare both ads 50/50 for 3 days
+    const cm = slots.find((x) => x.source === "auto" && x.role === "champion");
+    if (cm && cm.started <= addDays(today, -7) && !(S.equalUntil && S.equalUntil >= addDays(today, -7))) {
+      const w = await perfSince(cm.adId, addDays(today, -7), yesterday).catch(() => null), h = hist.byPost[cm.post];
+      if (w && w.conv >= 3 && h && h.conv >= 10 && w.spend / w.conv > 1.3 * (h.spend / h.conv)) {
+        S.equalUntil = addDays(today, 3);
+        changes.push(`⚖️ «${short(cm.name)}» подорожал ($${(w.spend / w.conv).toFixed(2)} против $${(h.spend / h.conv).toFixed(2)}) — 3 дня делю бюджет поровну, чтобы честно сравнить`);
+      }
+    }
     // 4b) the proven ad got tired (people saw it too often and messages got dear)?
     const c2 = slots.find((x) => x.source === "auto" && x.role === "champion");
     if (c2 && c2.started <= addDays(today, -7)) {
@@ -285,6 +308,22 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
       S.tried = { ...(S.tried || {}), [cand.post]: today };
       changes.push(`⚠️ «${short(cand.name)}» не запущен: ${String(e.message).slice(0, 80)}`);
     }
+  }
+
+  // 4d) two ads sharing one ad set (made before Zernio) → the second ad moves to its own ad set, same post
+  if (canCreate(S) && slots.length === 2 && (slots[0].adset || S.adsetId) === (slots[1].adset || S.adsetId)) {
+    const mv = slots.find((x) => x.role === "challenger") || slots.find((x) => x.source === "owner") || slots[1];
+    const stay = slots.find((x) => x !== mv);
+    try {
+      stay.slot = 0;
+      const r = await activate(1, { post: mv.post, name: mv.name }, S, creator, hist, dry);
+      if (r.adset !== (stay.adset || S.adsetId)) {
+        if (!dry && r.adId !== mv.adId) await creator.setStatus(mv.adId, "PAUSED");
+        pausedNow.add(mv.adId);
+        Object.assign(mv, { adId: r.adId, adset: r.adset, slot: 1 });
+        changes.push(`💰 «${short(mv.name)}» переведено в отдельный бюджет — теперь деньги между двумя объявлениями делятся по результатам`);
+      }
+    } catch (e) { changes.push(`⚠️ «${short(mv.name)}» не переведено в отдельный бюджет: ${String(e.message).slice(0, 80)}`); }
   }
 
   // 5) hard limit: every other ad in our ad sets is switched off

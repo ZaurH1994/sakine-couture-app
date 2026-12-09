@@ -3,6 +3,7 @@
 import { botStore, send, bakuToday, addDays, getPeople } from "../lib/telegram.mjs";
 import { graph, IG_USER_ID } from "../lib/meta.mjs";
 import { learnFromStories, makePlan, yesterdayStories, loadCandidates } from "../lib/stories.mjs";
+import { kpis, kpiText } from "../lib/kpi.mjs";
 
 const AD_ACCOUNT = "act_595503193240347";
 const MSG = "onsite_conversion.messaging_conversation_started_7d";
@@ -12,6 +13,7 @@ const bakuMidnight = (iso) => Math.floor(Date.UTC(+iso.slice(0, 4), +iso.slice(5
 export async function morningReport(context) {
   const st = botStore(context), today = bakuToday(), y = addDays(today, -1), L = ["☀️ <b>Утренний отчёт</b>", ""];
   try { await learnFromStories(context); } catch {}
+  try { L.push(kpiText(await kpis(context, today)), ""); } catch (e) { L.push("🎯 KPI: нет данных (" + String(e.message).slice(0, 60) + ")", ""); }
   try {
     const j = await graph(`${IG_USER_ID}/insights`, { metric: "reach,profile_views,accounts_engaged", metric_type: "total_value", period: "day", since: bakuMidnight(y), until: bakuMidnight(today) });
     const v = Object.fromEntries((j.data || []).map((m) => [m.name, (m.total_value || {}).value || 0]));
