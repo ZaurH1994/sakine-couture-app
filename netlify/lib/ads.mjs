@@ -275,7 +275,8 @@ export async function manage(context, creator, { dry = false } = {}) {
   // today's plan per dress: budget and the reason (shown at 09:00)
   try {
     const why = (s) => s.source === "owner" ? `выбор владелицы до ${human(s.until)}`
-      : s.role === "champion" ? "главное: самые дешёвые переписки" : `проба с ${human(s.started)}: проверяем, не лучше ли главного`;
+      : s.role === "champion" ? "главное: самые дешёвые переписки"
+      : s.role === "runnerup" ? `второе по результатам (бывшее главное), до ${human(s.until)}` : `проба с ${human(s.started)}: проверяем, не лучше ли главного`;
     const shared = sets.length === 1;
     S.todayPlan = (S.slots || []).map((s) => ({ name: s.name, role: s.role, source: s.source, why: why(s),
       budget: shared ? null : perSet[s.adset || S.adsetId] }));

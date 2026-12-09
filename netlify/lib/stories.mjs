@@ -441,6 +441,11 @@ export async function tick(context, now = new Date()) {
 }
 
 // "✅ Я поделилась": the post itself was shared to the story by hand — the automatic copy is not published
+// internal log of story decisions (not shown in the morning report)
+async function storyLog(st, text) {
+  const L = (await st.get("stories/log", { type: "json" })) || [];
+  L.push({ at: new Date().toISOString(), text }); await st.setJSON("stories/log", L.slice(-200));
+}
 export async function sharedByHand(context, date, i) {
   const st = botStore(context), key = `stories/plan/${date}`;
   const plan = await st.get(key, { type: "json" });
@@ -507,7 +512,7 @@ export async function learnFromStories(context) {
       for (const s of pubs.filter((x) => x.test === "step-up" && x.outcome)) {
         const pass = s.outcome.msgs >= strongAvg && s.outcome.msgs > 0;
         tiers[s.media.id] = { date: y, result: pass ? "pass" : "fail", msgs: s.outcome.msgs, bar: Number(strongAvg.toFixed(2)) };
-        (plan.changes = plan.changes || []).push(pass
+        await storyLog(st, pass
           ? `⬆️ Тест «сильный слот» пройден: пост в ${s.time} принёс ${s.outcome.msgs} переп. (норма сильного слота ${strongAvg.toFixed(1)}) — остаётся в сильных слотах 14 дней`
           : `↩️ Тест «сильный слот» не пройден: пост в ${s.time} — ${s.outcome.msgs} переп. (норма ${strongAvg.toFixed(1)}) — дальше по своим результатам`);
       }

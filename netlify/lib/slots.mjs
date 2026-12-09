@@ -31,7 +31,7 @@ export async function dressNamer(context) {
   const names = Object.fromEntries((((doc && doc.records) || {}).dresses || []).map((d) => [d.id, d.name]));
   return (post, fallback) => { const d = tags[post]; return (d && d !== "none" && names[d]) || fallback; };
 }
-const CHALLENGE_DAYS = 7, CHALLENGE_MAX = 14, TRIED_COOLDOWN = 60, PRIOR = 8;
+const CHALLENGE_DAYS = 7, CHALLENGE_MAX = 14, TRIED_COOLDOWN = 60, PRIOR = 8, RUNNER_DAYS = 7;
 const num = (x) => parseFloat(x) || 0;
 // conversations per $, pulled towards the average until there is evidence; 1.0 = average, 1.2 = 20% cheaper messages
 export const eff = (spend, c, avg) => ((c + PRIOR) / (spend + PRIOR * avg)) * avg;
@@ -252,7 +252,7 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
     else {
       const pick = (plan.replaceAdId && slots.find((x) => x.adId === plan.replaceAdId))
         || (plan.mode === "now" && owners[0])                                      // "replace": her current post makes room
-        || slots.find((x) => x.source === "auto" && x.role === "challenger")       // otherwise the proven auto ad stays
+        || slots.find((x) => x.source === "auto" && (x.role === "challenger" || x.role === "runnerup"))   // the main auto ad stays
         || slots.find((x) => x.source === "auto");
       targets = [pick ? pick.slot : freeNo() ?? 1];
     }
@@ -302,9 +302,29 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
         else S.tried = { ...(S.tried || {}), [ch.post]: today };
         if (rising) { /* the trial continues; judged again tomorrow */ }
         else if (wins) {
-          if (champ) await pause(champ, `🏆 «${short(ch.name)}» (${cpc(a)}) лучше, чем «${short(champ.name)}» (${cpc(b)}) — сразу становится главным`);
+          // the old main ad is proven second-best: it keeps the 2nd place as "runner-up" for up to 7 days instead of
+          // being replaced by an unknown post; after that a new trial takes the 2nd place (discovery must continue)
+          if (champ) { champ.role = "runnerup"; champ.started = today; champ.until = addDays(today, RUNNER_DAYS);
+            changes.push(`🏆 «${short(ch.name)}» (${cpc(a)}) лучше, чем «${short(champ.name)}» (${cpc(b)}) — сразу становится главным; «${short(champ.name)}» остаётся вторым до ${human(champ.until)}`); }
           ch.role = "champion"; ch.started = today;
         } else await pause(ch, `🆕 Проба «${short(ch.name)}» окончена: ${cpc(a)} за переписку — не лучше главного, остановлен`);
+      }
+    }
+    // 4a') the runner-up (the former main ad in the 2nd place): back to main if it is better again; it leaves the 2nd
+    // place for a new trial when its 7 days end or it falls clearly behind (30%+ dearer than the main ad)
+    const ru = slots.find((x) => x.source === "auto" && x.role === "runnerup"), mainNow = slots.find((x) => x.source === "auto" && x.role === "champion");
+    if (ru && mainNow) {
+      const since = [ru.started, mainNow.started].sort().pop();
+      const a = await perfSince(ru.adId, since, yesterday).catch(() => ({ spend: 0, conv: 0 }));
+      const b = await perfSince(mainNow.adId, since, yesterday).catch(() => ({ spend: 0, conv: 0 }));
+      const [gA, gB] = await Promise.all([growth(ru.adId, today, avg), growth(mainNow.adId, today, avg)]);
+      const eA = outlook(eff(a.spend, a.conv, avg), gA), eB = outlook(eff(b.spend, b.conv, avg), gB);
+      if (a.conv >= 5 && eA > eB * 1.05) {
+        ru.role = "champion"; mainNow.role = "runnerup"; mainNow.until = ru.until; ru.until = null; ru.started = today;
+        changes.push(`🏆 «${short(ru.name)}» снова лучше — снова главный`);
+      } else if (ru.until <= today || (a.conv + b.conv >= 6 && eA < eB / 1.3)) {
+        S.tried = { ...(S.tried || {}), [ru.post]: today };
+        await pause(ru, `↪️ «${short(ru.name)}» уступает место второго новой пробе (${ru.until <= today ? "его 7 дней закончились" : "заметно дороже главного"})`);
       }
     }
     // 4a+) the main ad's last 7 days clearly dearer (+30%) than its record → compare both ads 50/50 for 3 days
@@ -327,12 +347,12 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
     }
     // 4c) keep the right number of auto places, then fill them: proven first, then a challenger
     auto = slots.filter((x) => x.source === "auto");
-    while (auto.length > autoNeed) { const s = auto.find((x) => x.role === "challenger") || auto[auto.length - 1]; await pause(s, `Место «${short(s.name)}» занято выбранным постом`); auto = slots.filter((x) => x.source === "auto"); }
+    while (auto.length > autoNeed) { const s = auto.find((x) => x.role === "challenger") || auto.find((x) => x.role === "runnerup") || auto[auto.length - 1]; await pause(s, `Место «${short(s.name)}» занято выбранным постом`); auto = slots.filter((x) => x.source === "auto"); }
     const free = () => cands.filter((c) => !inUse().has(c.post));
     // the main place is empty (main ad tired or stopped): a trial ad already doing well (5+ conversations, at or below
     // the average cost) is promoted instead of bringing back an older post
     if (!auto.some((x) => x.role === "champion")) {
-      const t = auto.find((x) => x.role === "challenger");
+      const t = auto.find((x) => x.role === "runnerup") || auto.find((x) => x.role === "challenger");
       if (t) {
         const r = await perfSince(t.adId, t.started, yesterday).catch(() => ({ spend: 0, conv: 0 }));
         if (r.conv >= 5 && r.spend / r.conv <= avg) {
@@ -556,7 +576,8 @@ export function slotsText(S) {
   const s = S.slots || [];
   if (!s.length) return "Сейчас в рекламе: —";
   const row = (x) => x.source === "owner" ? `👩 «${short(x.name)}» — ваш выбор до ${human(x.until)} 08:40`
-    : x.role === "champion" ? `🏆 «${short(x.name)}» — главный (самые дешёвые переписки)` : `🆕 «${short(x.name)}» — проба с ${human(x.started)}`;
+    : x.role === "champion" ? `🏆 «${short(x.name)}» — главный (самые дешёвые переписки)`
+    : x.role === "runnerup" ? `🥈 «${short(x.name)}» — второй по результатам, до ${human(x.until)}` : `🆕 «${short(x.name)}» — проба с ${human(x.started)}`;
   const L = ["Сейчас в рекламе (максимум 2):", ...s.map((x) => "• " + row(x))];
   if (S.pending) L.push(`⏭ С ${human(S.pending.startOn)} 08:40: ${S.pending.posts.map((p) => "«" + p.name + "»").join(" и ")}`);
   for (const q of S.queue || []) L.push(`⏭ В очереди: ${q.posts.map((p) => "«" + p.name + "»").join(" и ")} на ${q.days} дн.`);
