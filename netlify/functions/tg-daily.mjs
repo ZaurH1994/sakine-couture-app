@@ -64,6 +64,12 @@ export async function morningReport(context) {
       L.push(`📣 <b>Реклама сегодня</b> (бюджет $${(S.lastDaily || 0).toFixed(2)}):`);
       for (const x of S.todayPlan) L.push(`• «${x.name}»${x.budget != null ? ` — $${x.budget.toFixed(2)}` : ""} — ${x.why}`);
       if (S.todayPlanNote) L.push(`  ${S.todayPlanNote}`);
+      if (S.pace) {
+        const pc = Math.round(100 * S.pace.forecast / S.pace.cap);
+        L.push(`📅 Месяц: потрачено $${S.pace.spent.toFixed(2)} из $${S.pace.cap} · прогноз к концу месяца $${S.pace.forecast.toFixed(0)} (${pc}%)`
+          + ` · Meta тратит ${Math.round(S.pace.delivery * 100)}% выделенного${S.pace.delivery < 0.95 ? " — бюджет поднят, чтобы потратить план" : ""}`);
+        if (pc < 95) L.push(`⚠️ Прогноз: к концу месяца останется ≈$${(S.pace.cap - S.pace.forecast).toFixed(0)}. Система поднимает дневной бюджет постепенно (до +30% в день), без «слива» в последний день.`);
+      }
     } else if (S.paused) L.push("📣 Реклама на паузе.");
   } catch {}
   try {
