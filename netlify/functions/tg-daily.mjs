@@ -23,6 +23,16 @@ export async function morningReport(context) {
     // daily record of the 4 KPIs (for the trend and, later, the website dashboard) — never overwritten
     const hist = (await st.get("kpi/daily", { type: "json" })) || {};
     if (!hist[today]) { hist[today] = k; await st.setJSON("kpi/daily", hist); }
+    // volume first: messages make bookings. Fewer messages than the old average 2 days in a row → say so and why
+    const prev = hist[addDays(today, -1)], y2 = prev && prev.perDay ? prev.perDay.y : null, y1 = k.perDay.y, base = k.perDay.base;
+    if (y1 != null && y2 != null && y1 < base && y2 < base) {
+      const S = (await st.get("ads/settings", { type: "json" })) || {};
+      const budget = S.lastDaily || 0, spentY = k.spend.y || 0;
+      const why = budget && spentY < 0.8 * budget
+        ? `Meta потратила меньше бюджета ($${spentY.toFixed(2)} из $${budget.toFixed(2)}) — недоставка, система добавит недостающее в следующие дни`
+        : `бюджет потрачен ($${spentY.toFixed(2)}), значит объявления приносят меньше сообщений — система проверит объявления и время показа`;
+      L.push(`⚠️ <b>Мало сообщений 2 дня подряд:</b> ${y2} и ${y1} (обычно было ${base.toFixed(1)} в день). Причина: ${why}.`, "");
+    }
   } catch (e) { L.push("🎯 KPI: нет данных (" + String(e.message).slice(0, 60) + ")", ""); }
   try {
     const j = await graph(`${IG_USER_ID}/insights`, { metric: "reach,profile_views,accounts_engaged", metric_type: "total_value", period: "day", since: bakuMidnight(y), until: bakuMidnight(today) });
