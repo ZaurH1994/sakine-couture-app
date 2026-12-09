@@ -287,6 +287,13 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
     // Otherwise it is judged when there is enough evidence (day 3: 8+ conversations or the cost of ~8 · day 7: spent
     // 4 × average cost · day 14: always).
     if (ch && ch.started <= addDays(today, -1)) {
+      const z = await perfSince(ch.adId, ch.started, yesterday).catch(() => null);
+      if (z && z.conv === 0 && z.spend >= Math.max(3, 3 * avg)) {
+        S.tried = { ...(S.tried || {}), [ch.post]: today };
+        await pause(ch, `🛑 Проба «${short(ch.name)}» остановлена досрочно: $${z.spend.toFixed(2)} без единой переписки`);
+      }
+    }
+    if (ch && slots.includes(ch) && ch.started <= addDays(today, -1)) {
       const a = await perfSince(ch.adId, ch.started, yesterday);
       const b = champ ? await perfSince(champ.adId, ch.started, yesterday) : { spend: 0, conv: 0 };
       const [gA, gB] = await Promise.all([growth(ch.adId, today, avg), champ ? growth(champ.adId, today, avg) : 1]);
@@ -323,8 +330,17 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
         ru.role = "champion"; mainNow.role = "runnerup"; mainNow.until = ru.until; ru.until = null; ru.started = today;
         changes.push(`🏆 «${short(ru.name)}» снова лучше — снова главный`);
       } else if (ru.until <= today || (a.conv + b.conv >= 6 && eA < eB / 1.3)) {
+        // only give up a proven second-best for a post expected to do at least as well: the best candidate's score
+        // (its own ad history, story results, DM demand, reactions) must reach 90% of the runner-up's; otherwise the
+        // runner-up keeps the place (at most 14 days in total)
+        const best = rankPotential(cands.filter((c) => !inUse().has(c.post)), hist.byPost, avg, S, today)[0];
+        const ruScore = eff(a.spend, a.conv, avg);
+        const keep = best && best.score < 0.9 * ruScore && !(eA < eB / 1.3) && ru.started > addDays(today, -14);
+        if (keep) { changes.push(`🥈 «${short(ru.name)}» остаётся вторым: лучший кандидат (${short(best.name)}) пока слабее`); ru.until = addDays(today, 1); }
+        else {
         S.tried = { ...(S.tried || {}), [ru.post]: today };
-        await pause(ru, `↪️ «${short(ru.name)}» уступает место второго новой пробе (${ru.until <= today ? "его 7 дней закончились" : "заметно дороже главного"})`);
+        await pause(ru, `↪️ «${short(ru.name)}» уступает место второго новой пробе (${ru.until <= today ? "его срок закончился" : "заметно дороже главного"})`);
+        }
       }
     }
     // 4a+) the main ad's last 7 days clearly dearer (+30%) than its record → compare both ads 50/50 for 3 days
