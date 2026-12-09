@@ -306,6 +306,15 @@ export async function guard(context, creator, { now = new Date() } = {}) {
     if (c.status === "ACTIVE") { await creator.setStatus(S.campaignId, "PAUSED"); await log(st, `Лимит $${S.monthlyCap} достигнут ($${spent.toFixed(2)}) — пауза до 1-го числа`); }
     return "paused at limit";
   }
+  // payment or account problem (card declined, account disabled): ads stop by themselves — tell the owner once a day
+  try {
+    const acc = await graph(AD_ACCOUNT, { fields: "account_status,disable_reason" });
+    if (acc.account_status !== 1 && S.accountAlertOn !== today) {
+      for (const p of await getPeople(st)) { try { await send(p.chat_id, `⚠️ Рекламный аккаунт Meta не работает (статус ${acc.account_status}${acc.disable_reason ? ", причина " + acc.disable_reason : ""}). Чаще всего это оплата: проверьте карту в Meta → Платежи. Реклама сейчас не показывается.`); } catch {} }
+      await saveSettings(st, { accountAlertOn: today });
+      await log(st, "Рекламный аккаунт не активен — отправлено предупреждение");
+    }
+  } catch {}
   if (S.paused || !S.adsetId) return `ok $${spent.toFixed(2)} / $${S.monthlyCap}`;
   const hour = (now.getUTCHours() + 4) % 24, L = S.learn || {}, avg = L.cpc || 2;
   let want = "ACTIVE", why = "";

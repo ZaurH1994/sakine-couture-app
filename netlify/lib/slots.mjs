@@ -40,7 +40,7 @@ const short = (s) => String(s || "").slice(0, 40);
 // ---------- what each post has done as an ad (all campaigns, last 180 days) ----------
 export async function postHistory(today) {
   const [ads, ins] = await Promise.all([
-    graph(`${AD_ACCOUNT}/ads`, { fields: "id,name,status,adset_id,campaign_id,creative{effective_instagram_media_id}", limit: 200 }),
+    graph(`${AD_ACCOUNT}/ads`, { fields: "id,name,status,effective_status,adset_id,campaign_id,creative{effective_instagram_media_id}", limit: 200 }),
     graph(`${AD_ACCOUNT}/insights`, { fields: "ad_id,spend,actions", level: "ad", limit: 500,
       time_range: JSON.stringify({ since: addDays(today, -180), until: addDays(today, -1) }) }),
   ]);
@@ -50,7 +50,7 @@ export async function postHistory(today) {
     if (!p) continue;
     if (OLD_CAMPAIGNS.has(a.campaign_id)) continue;            // their results are in FROZEN_POSTS (campaigns deleted)
     postOf[a.id] = p;
-    (adsByPost[p] = adsByPost[p] || []).push({ id: a.id, name: a.name, status: a.status, adset: a.adset_id });
+    (adsByPost[p] = adsByPost[p] || []).push({ id: a.id, name: a.name, status: a.status, eff: a.effective_status, adset: a.adset_id });
   }
   for (const [p, h] of Object.entries(FROZEN_POSTS)) byPost[p] = { spend: h.spend, conv: h.conv };
   for (const r of ins.data || []) {
@@ -207,8 +207,13 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
   for (const s of slots) s.name = named(s.post, s.name);
   const nameOf = (post) => (cands.find((c) => c.post === post) || {}).name || "пост";
 
-  // 0) drop slots whose ad was deleted by hand
+  // 0) drop slots whose ad was deleted by hand, or that Meta rejected (that post is not retried for 60 days)
   slots = slots.filter((s) => (hist.adsByPost[s.post] || []).some((a) => a.id === s.adId && a.status !== "DELETED" && a.status !== "ARCHIVED"));
+  for (const s of slots.filter((x) => (hist.adsByPost[x.post] || []).some((a) => a.id === x.adId && a.eff === "DISAPPROVED"))) {
+    S.tried = { ...(S.tried || {}), [s.post]: today };
+    changes.push(`⛔ Meta отклонила объявление «${short(s.name)}» — место займёт следующий пост`);
+    slots = slots.filter((x) => x !== s);
+  }
 
   // 1) days without ads are added to the owner's period
   if (!shouldRun && S.extendedOn !== today) {
