@@ -4,7 +4,7 @@
 // 3) if it still fails, the story is marked failed and Telegram shows Instagram's exact answer.
 import assert from "node:assert/strict";
 const blobs = new Map(), sent = [], edits = [], uploads = [];
-const containers = {}; let n = 1, refuseNext = 0;
+const containers = {}; let n = 1, refuseNext = 0, published = 0, handStory = null;
 const res = (o) => new Response(JSON.stringify(o), { headers: { "content-type": "application/json" } });
 globalThis.fetch = async (url, opts = {}) => {
   const u = new URL(String(url)), method = (opts.method || "GET").toUpperCase();
@@ -24,7 +24,8 @@ globalThis.fetch = async (url, opts = {}) => {
     const id = "C" + n++; uploads.push(q.get("video_url") || q.get("image_url"));
     containers[id] = refuseNext-- > 0 ? "ERROR" : "FINISHED"; return res({ id });
   }
-  if (method === "POST" && path.endsWith("/media_publish")) return res({ id: "STORY" + n++ });
+  if (method === "POST" && path.endsWith("/media_publish")) { published++; return res({ id: "STORY" + n++ }); }
+  if (path.endsWith("/stories")) return res({ data: handStory ? [handStory] : [] });
   if (containers[path]) return res({ status_code: containers[path], status: containers[path] === "ERROR" ? "Error: Media upload has failed with error code 2207076" : "Finished" });
   return res({});
 };
@@ -67,4 +68,13 @@ p = await plan("2026-12-11");
 check("C1: after two refusals the story is marked failed", () => assert.equal(p.slots[0].state, "failed"));
 check("C2: Telegram shows Instagram's exact answer", () => assert.match(edits.at(-1), /2207076/));
 check("C3: never replaced by another post", () => assert.ok(uploads.every((x) => x.includes("/sv/1803"))));
+// D) the owner shares the post itself to the story after the preview → no copy is published, the story is measured
+await st.setJSON("stories/plan/2026-12-12", { date: "2026-12-12", slots: [{ time: "22:00", state: "planned", media: { id: "1804", kind: "VIDEO", url: "u", permalink: "https://instagram.com/reel/x" } }], backups: [] });
+await tick({}, at("2026-12-12", "21:45"));
+handStory = { id: "HAND1", timestamp: at("2026-12-12", "21:50").toISOString() };
+const before = published;
+await tick({}, at("2026-12-12", "21:55"));
+const pD = await plan("2026-12-12");
+check("D1: post shared by hand is detected → no copy published", () => { assert.equal(published, before); assert.equal(pD.slots[0].state, "published"); assert.equal(pD.slots[0].storyId, "HAND1"); });
+check("D2: Telegram preview says the story leads to the post", () => assert.match(edits.at(-1), /ведёт на пост/));
 console.log(`\n${ok} checks passed`);

@@ -211,7 +211,10 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
   slots = slots.filter((s) => (hist.adsByPost[s.post] || []).some((a) => a.id === s.adId && a.status !== "DELETED" && a.status !== "ARCHIVED"));
   for (const s of slots.filter((x) => (hist.adsByPost[x.post] || []).some((a) => a.id === x.adId && a.eff === "DISAPPROVED"))) {
     S.tried = { ...(S.tried || {}), [s.post]: today };
-    changes.push(`⛔ Meta отклонила объявление «${short(s.name)}» — место займёт следующий пост`);
+    if (s.source === "owner") {
+      // her choice is never replaced silently: she is asked to pick another; until then the system's best post fills in
+      changes.push(`⛔ Meta отклонила выбранный вами пост «${short(s.name)}». Пока вы не выберете другой (📣 Реклама → ➕ Продвигать пост), место занимает лучший пост системы`);
+    } else changes.push(`⛔ Meta отклонила объявление «${short(s.name)}» — место займёт следующий пост`);
     slots = slots.filter((x) => x !== s);
   }
 
@@ -351,24 +354,28 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
     const stay = slots.find((x) => x !== mv);
     try {
       stay.slot = 0;
-      // hand-made ads often use an ad-only copy of the photo, which Meta will not reuse — then use a profile post
-      // of the SAME dress (linked in the app's dress list), newest first
-      const tags = (await st.get("tags", { type: "json" })) || {}, dress = tags[mv.post];
-      const same = dress && dress !== "none" ? Object.keys(tags).filter((p) => tags[p] === dress && p !== mv.post) : [];
-      const order = [mv.post, ...same.sort((x, y) => (y > x ? 1 : -1))];
-      let r = null, lastErr = null;
-      for (const post of order) {
-        try { r = await activate(1, { post, name: mv.name }, S, creator, hist, dry); if (post !== mv.post) mv.post = post; break; }
-        catch (e) { lastErr = e; if (!/organic|not_boostable|instagram_story_id/i.test(String(e.message))) break; }
+      // only the SAME post is ever used (never another post of the dress, which could show other dresses);
+      // a hand-made ad built on an ad-only copy of a photo cannot be moved — it then finishes in the shared budget
+      if ((S.noMove || {})[mv.adId]) throw Object.assign(new Error("skip"), { quiet: true });
+      let r;
+      try { r = await activate(1, { post: mv.post, name: mv.name }, S, creator, hist, dry); }
+      catch (e) {
+        if (/organic|instagram_story_id|не подтвердила/i.test(String(e.message))) {
+          S.noMove = { ...(S.noMove || {}), [mv.adId]: today };
+          throw Object.assign(new Error(`«${short(mv.name)}» сделано вручную из копии фото, которой нет в профиле — Meta не даёт её переносить; проба заканчивается в общем бюджете, все следующие объявления — сразу в отдельном`), { info: true });
+        }
+        throw e;
       }
-      if (!r) throw lastErr || new Error("нет подходящего поста");
       if (r.adset !== (stay.adset || S.adsetId)) {
         if (!dry && r.adId !== mv.adId) await creator.setStatus(mv.adId, "PAUSED");
         pausedNow.add(mv.adId);
         Object.assign(mv, { adId: r.adId, adset: r.adset, slot: 1 });
         changes.push(`💰 «${short(mv.name)}» переведено в отдельный бюджет — теперь деньги между двумя объявлениями делятся по результатам`);
       }
-    } catch (e) { changes.push(`⚠️ «${short(mv.name)}» не переведено в отдельный бюджет: ${String(e.message).slice(0, 80)}`); }
+    } catch (e) {
+      if (e.info) changes.push("ℹ️ " + e.message);
+      else if (!e.quiet) changes.push(`⚠️ «${short(mv.name)}» не переведено в отдельный бюджет: ${String(e.message).slice(0, 120)}`);
+    }
   }
 
   // 5) hard limit: every other ad in our ad sets is switched off

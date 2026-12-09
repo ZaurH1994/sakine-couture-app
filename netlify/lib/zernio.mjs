@@ -38,13 +38,15 @@ async function metaAdsAccount() {
 // Create an Instagram Direct ("Send message") ad from an existing post or reel inside OUR ad set.
 // Created paused; the ad manager switches it on itself, so the 2-ad rule and budgets stay in one place.
 export async function zernioCreateAd(adsetId, post) {
-  const j = await z("/ads/messaging", {
-    method: "POST",
-    body: {
-      accountId: await metaAdsAccount(), adAccountId: AD_ACCOUNT, destination: "instagram_direct",
-      adSetId: adsetId, existingPostId: post.id, name: post.name || `Пост ${String(post.id).slice(-4)}`, status: "PAUSED",
-    },
-  });
+  const body = {
+    accountId: await metaAdsAccount(), adAccountId: AD_ACCOUNT, destination: "instagram_direct",
+    adSetId: adsetId, existingPostId: post.id, name: post.name || `Пост ${String(post.id).slice(-4)}`,
+  };
+  // 1) Meta checks the whole ad first and creates nothing ("validate only"); a post Meta would refuse never goes live
+  const v = await z("/ads/messaging", { method: "POST", body: { ...body, validateOnly: true } });
+  if (!v.validateOnly || (v.results || []).some((r) => r.status !== "validated" && r.status !== "skipped")) throw new Error("Zernio: Meta не подтвердила объявление при проверке");
+  // 2) only then the real ad, paused; the manager switches it on
+  const j = await z("/ads/messaging", { method: "POST", body: { ...body, status: "PAUSED" } });
   const ad = j.ad || (j.ads && j.ads[0]);
   if (!ad || !ad.platformAdId) throw new Error("Zernio: no ad id returned");
   return ad.platformAdId;

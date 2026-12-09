@@ -236,8 +236,11 @@ async function createContainer(m) {
   return j.id;
 }
 async function preview(chat, slot, date, i) {
-  const caption = `📲 Сторис в ${slot.time}${slot.media.kind === "VIDEO" ? " (видео)" : ""}\nЕсли не нужно — нажмите ❌. Без ответа опубликую автоматически.`;
-  const reply_markup = { inline_keyboard: [[{ text: "❌ Отклонить", callback_data: `rej:${date}:${i}` }]] };
+  const caption = `📲 Сторис в ${slot.time}${slot.media.kind === "VIDEO" ? " (видео)" : ""}\nЕсли не нужно — нажмите ❌. Без ответа опубликую автоматически.`
+    + (slot.media.permalink ? `\n\n🔗 Чтобы сторис вела на пост: «Открыть пост» → в Instagram ✈️ → «Добавить в историю» → опубликовать. Я замечу это сама и копию не опубликую.` : "");
+  const rows = [[{ text: "❌ Отклонить", callback_data: `rej:${date}:${i}` }]];
+  if (slot.media.permalink) rows.push([{ text: "📲 Открыть пост", url: slot.media.permalink }, { text: "✅ Я поделилась", callback_data: `shr:${date}:${i}` }]);
+  const reply_markup = { inline_keyboard: rows };
   try {
     const r = await tg("sendPhoto", { chat_id: chat, photo: slot.media.thumb || slot.media.url, caption, reply_markup });
     return r.message_id;
@@ -272,12 +275,29 @@ export async function tick(context, now = new Date()) {
         s.state = "failed"; s.error = (s.errors || []).at(-1);
         for (const p of people) { try { await send(p.chat_id, `⚠️ Сторис в ${s.time} не подготовлена. Ответ Instagram: ${s.error}`); } catch {} }
       }
-      if (s.state === "notified") { s.msgs = []; for (const p of people) { try { s.msgs.push({ chat: p.chat_id, id: await preview(p.chat_id, s, plan.date, i) }); } catch {} } }
+      if (s.state === "notified") { s.notifiedAt = now.toISOString(); s.msgs = []; for (const p of people) { try { s.msgs.push({ chat: p.chat_id, id: await preview(p.chat_id, s, plan.date, i) }); } catch {} } }
       changed = true;
     } else if (s.state === "notified") {
       // Instagram processes the file between the preview and the posting time. Check every tick;
       // if it refuses the file, upload the same post once more, otherwise report Instagram's exact answer.
       try {
+        // did someone share the post itself to the story (clickable to the post)? then no copy is published
+        if (!s.shared && s.notifiedAt) {
+          const live = await graph(`${IG_USER_ID}/stories`, { fields: "id,timestamp" }).catch(() => ({ data: [] }));
+          const own = (live.data || []).find((x) => new Date(x.timestamp) >= new Date(s.notifiedAt)
+            && !plan.slots.some((o) => o.storyId === x.id));
+          if (own) { s.shared = true; s.storyId = own.id; }
+        }
+        if (s.shared) {
+          s.state = "published"; s.publishedAt = s.publishedAt || new Date().toISOString(); s.byHand = true;
+          if (s.storyId) {
+            const history = (await st.get("stories/history", { type: "json" })) || [];
+            history.push({ mediaId: s.media.id, dressId: s.media.dress || null, date: plan.date, time: s.time, storyId: s.storyId, shared: true });
+            await st.setJSON("stories/history", history.slice(-300));
+          }
+          for (const m of s.msgs || []) await setCaption(m.chat, m.id, `✅ В ${s.time}: поделились самим постом (сторис ведёт на пост) — копию не публикую`);
+          changed = true; continue;
+        }
         const c = await graph(s.container, { fields: "status_code,status" });
         if (c.status_code === "FINISHED" && mins <= 0) {
           const pub = await graph(`${IG_USER_ID}/media_publish`, { creation_id: s.container }, "POST");
@@ -332,6 +352,16 @@ export async function tick(context, now = new Date()) {
   return plan.slots.map((s) => `${s.time}:${s.state}`).join(" ");
 }
 
+// "✅ Я поделилась": the post itself was shared to the story by hand — the automatic copy is not published
+export async function sharedByHand(context, date, i) {
+  const st = botStore(context), key = `stories/plan/${date}`;
+  const plan = await st.get(key, { type: "json" });
+  const s = plan && plan.slots[i];
+  if (!s) return "Не найдено";
+  if (s.state === "published") return "Уже опубликовано";
+  s.shared = true; await st.setJSON(key, plan);
+  return "Спасибо! Копию не публикую";
+}
 export async function reject(context, date, i) {
   const st = botStore(context), key = `stories/plan/${date}`;
   const plan = await st.get(key, { type: "json" });

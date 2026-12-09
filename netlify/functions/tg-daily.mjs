@@ -47,6 +47,15 @@ export async function morningReport(context) {
     if (rv && rv.date === y) L.push("", rv.text, "");
     else { const ys = await yesterdayStories(context); if (ys && ys.count) L.push(`📸 <b>Сторис вчера:</b> ${ys.count}, охват ${ys.reach}${ys.best ? `, лучшая в ${ys.best}` : ""}`); }
   } catch {}
+  // today's ads: which dresses, how much each, and why
+  try {
+    const S = (await st.get("ads/settings", { type: "json" })) || {};
+    if (S.todayPlan && S.todayPlan.length && S.lastRun === today) {
+      L.push(`📣 <b>Реклама сегодня</b> (бюджет $${(S.lastDaily || 0).toFixed(2)}):`);
+      for (const x of S.todayPlan) L.push(`• «${x.name}»${x.budget != null ? ` — $${x.budget.toFixed(2)}` : ""} — ${x.why}`);
+      if (S.todayPlanNote) L.push(`  ${S.todayPlanNote}`);
+    } else if (S.paused) L.push("📣 Реклама на паузе.");
+  } catch {}
   try {
     const a = await graph(`${AD_ACCOUNT}/insights`, { fields: "spend,actions", date_preset: "yesterday" });
     const r = (a.data && a.data[0]) || {};

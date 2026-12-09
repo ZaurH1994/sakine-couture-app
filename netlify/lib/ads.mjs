@@ -272,6 +272,15 @@ export async function manage(context, creator, { dry = false } = {}) {
     } catch { perSet = Object.fromEntries(sets.map((id) => [id, Math.round(daily / 2 * 100) / 100])); }
   }
   const mainBudget = perSet[sets[0]];
+  // today's plan per dress: budget and the reason (shown at 09:00)
+  try {
+    const why = (s) => s.source === "owner" ? `выбор владелицы до ${human(s.until)}`
+      : s.role === "champion" ? "главное: самые дешёвые переписки" : `проба с ${human(s.started)}: проверяем, не лучше ли главного`;
+    const shared = sets.length === 1;
+    S.todayPlan = (S.slots || []).map((s) => ({ name: s.name, role: s.role, source: s.source, why: why(s),
+      budget: shared ? null : perSet[s.adset || S.adsetId] }));
+    S.todayPlanNote = shared ? `оба объявления в общем бюджете $${perSet[sets[0]].toFixed(2)} — Meta делит его сама` : (S.lastSplitText || "").replace(/^.*\(/, "(");
+  } catch {}
   if (shouldRun && daily > 0 && !dry) {
     for (const id of split ? sets : [sets[0]]) await creator.setDailyBudget(id, perSet[id]);
     for (const id of [S.adsetId, S.adset2Id].filter(Boolean)) {
@@ -287,7 +296,7 @@ export async function manage(context, creator, { dry = false } = {}) {
   if (!dry) {
     await saveSettings(st, { slots: S.slots || [], activeAds: S.activeAds || [], adPosts: S.adPosts || {}, adsetsInUse: S.adsetsInUse, adset2Id: S.adset2Id || null,
       pending: S.pending || null, queue: S.queue || [], tried: S.tried || {}, extendedOn: S.extendedOn || null, remindedFor: S.remindedFor || null,
-      equalUntil: S.equalUntil || null, lastRun: today, lastDaily: daily, learn: L, brake: null, lastSplitText: S.lastSplitText || null, perSet: split ? perSet : null });
+      equalUntil: S.equalUntil || null, todayPlan: S.todayPlan || [], todayPlanNote: S.todayPlanNote || "", noMove: S.noMove || {}, lastRun: today, lastDaily: daily, learn: L, brake: null, lastSplitText: S.lastSplitText || null, perSet: split ? perSet : null });
     for (const c of changes) await log(st, c);
   }
   return { spent, daily, perAdset: mainBudget, perSet, adsets: S.adsetsInUse, slots: S.slots, changes, learn: L };
