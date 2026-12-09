@@ -1,6 +1,6 @@
-// Frozen history (read from Meta on 9 Dec 2026, before the old campaigns "Insta Trafik" and "Reklam" were deleted
-// at the owner's request). Deleted campaigns can drop out of Meta's reports, so the numbers the system relies on
-// are kept here: past results per Instagram post, monthly ad spend for the app's expenses, and the KPI baseline.
+// Frozen copy of the ad history (read from Meta on 9 Dec 2026). The old campaigns ("Insta Trafik", "Reklam", …)
+// stay PAUSED and are NEVER deleted — the owner's rule: the whole approach is built on history. This copy is only a
+// second safety net: past results per Instagram post, monthly ad spend for the app's expenses, the KPI baseline.
 
 // past ad results per Instagram post in the old campaigns (all time until 7 Dec 2026)
 export const OLD_CAMPAIGNS = new Set(["120234428087130233", "120215835742990233", "120215791883620233"]);

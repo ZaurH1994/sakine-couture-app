@@ -90,6 +90,18 @@ export function equalWindow(S, today, rows) {
   if (rows.reduce((a, r) => a + (r.conv || 0), 0) < 6) return "пока мало переписок — поровну, чтобы честно сравнить";
   return null;
 }
+// Growth: not only where an ad stands, but where it is heading. Messages per $ in the last 3 days compared with the
+// 4 days before (both pulled to the average while evidence is thin). 1.0 = steady, 1.3 = clearly improving.
+export function growthOf(recent, before, avg) {
+  if (recent.spend + before.spend < 2 * avg) return 1;                 // too little to tell
+  return eff(recent.spend, recent.conv, avg) / Math.max(1e-9, eff(before.spend, before.conv, avg));
+}
+export async function growth(adId, today, avg) {
+  const [r, b] = await Promise.all([perfSince(adId, addDays(today, -3), addDays(today, -1)), perfSince(adId, addDays(today, -7), addDays(today, -4))]).catch(() => [null, null]);
+  return r && b ? growthOf(r, b, avg) : 1;
+}
+// level × direction: today's efficiency adjusted by its trend (capped, so a trend never outweighs a clear level gap)
+export const outlook = (e, g) => e * Math.min(1.25, Math.max(0.8, Math.sqrt(g)));
 export async function budgetShares(S, today, avg) {
   const bySet = {};
   for (const s of S.slots || []) (bySet[s.adset || S.adsetId] = bySet[s.adset || S.adsetId] || []).push(s);
@@ -103,7 +115,8 @@ export async function budgetShares(S, today, avg) {
       if (s.source === "owner") floor = Math.max(floor, 0.30);
       if (s.role === "challenger" && s.started > addDays(today, -7)) floor = Math.max(floor, 0.35);
     }
-    rows.push({ key, eff: eff(spend, c, avg), floor, spend, conv: c });
+    const g = await growth(list[0].adId, today, avg).catch(() => 1);   // one ad per ad set
+    rows.push({ key, eff: outlook(eff(spend, c, avg), g), growth: g, floor, spend, conv: c });
   }
   const eq = equalWindow(S, today, rows);
   if (eq && rows.length === 2) return { shares: Object.fromEntries(rows.map((r) => [r.key, 0.5])), rows, equal: eq };
@@ -252,10 +265,16 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
       const enough = a.spend >= 4 * avg || ch.started <= addDays(today, -CHALLENGE_MAX);
       if (enough) {
         const b = champ ? await perfSince(champ.adId, ch.started, yesterday) : { spend: 0, conv: 0 };
-        const eA = eff(a.spend, a.conv, avg), eB = champ ? eff(b.spend, b.conv, avg) : 0;
+        // compare level AND direction: a challenger that is clearly improving faster gets more time, not a stop
+        const [gA, gB] = await Promise.all([growth(ch.adId, today, avg), champ ? growth(champ.adId, today, avg) : 1]);
+        const eA = outlook(eff(a.spend, a.conv, avg), gA), eB = champ ? outlook(eff(b.spend, b.conv, avg), gB) : 0;
         const cpc = (x) => (x.conv ? "$" + (x.spend / x.conv).toFixed(2) : "нет переписок");
-        S.tried = { ...(S.tried || {}), [ch.post]: today };
-        if (a.conv >= 2 && eA > eB * 1.05) {
+        const wins = a.conv >= 2 && eA > eB * 1.05;
+        const rising = !wins && gA >= 1.2 && gA > gB * 1.1 && ch.started > addDays(today, -CHALLENGE_MAX);
+        if (rising) changes.push(`📈 «${short(ch.name)}» пока ${cpc(a)} за переписку, но быстро улучшается (+${Math.round((gA - 1) * 100)}% за 3 дня) — продлеваю пробу`);
+        else S.tried = { ...(S.tried || {}), [ch.post]: today };
+        if (rising) { /* the trial continues; judged again tomorrow */ }
+        else if (wins) {
           if (champ) await pause(champ, `🏆 «${short(ch.name)}» (${cpc(a)}) дешевле, чем «${short(champ.name)}» (${cpc(b)}) — теперь он главный`);
           ch.role = "champion"; ch.started = today;
         } else await pause(ch, `🆕 Проба «${short(ch.name)}» окончена: ${cpc(a)} за переписку — не лучше главного, остановлен`);
