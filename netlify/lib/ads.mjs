@@ -295,6 +295,11 @@ export async function manage(context, creator, { dry = false } = {}) {
   if (shouldRun) { try { const t = await audienceReview(st, S, creator, today, { dry }); if (t) changes.push("👥 " + t); } catch (e) { changes.push("⚠️ аудитория не проверена: " + String(e.message).slice(0, 80)); } }
 
   if (!dry) {
+    try {
+      const roles = (await st.get("ads/roles", { type: "json" })) || {};
+      roles[today] = Object.fromEntries((S.slots || []).map((s) => [s.adId, s.role === "champion" ? "main" : "second"]));
+      const keep = Object.keys(roles).sort().slice(-180); await st.setJSON("ads/roles", Object.fromEntries(keep.map((k) => [k, roles[k]])));
+    } catch {}
     await saveSettings(st, { slots: S.slots || [], activeAds: S.activeAds || [], adPosts: S.adPosts || {}, adsetsInUse: S.adsetsInUse, adset2Id: S.adset2Id || null,
       pending: S.pending || null, queue: S.queue || [], tried: S.tried || {}, extendedOn: S.extendedOn || null, remindedFor: S.remindedFor || null,
       equalUntil: S.equalUntil || null, todayPlan: S.todayPlan || [], todayPlanNote: S.todayPlanNote || "", noMove: S.noMove || {}, lastRun: today, lastDaily: daily, learn: L, brake: null, lastSplitText: S.lastSplitText || null, perSet: split ? perSet : null });

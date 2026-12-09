@@ -6,9 +6,13 @@ financial and technical KPIs will be added next to them later. They will also go
 | # | KPI | Definition | Source | Better | Baseline (Aug–Sep 2026, old way) |
 |---|---|---|---|---|---|
 | 1 | Cost per conversation | ad spend ÷ conversations started from ads | Meta | lower | **$1.66** ($320.79 / 193) |
-| 2 | Conversations a day | conversations started from ads ÷ days | Meta | higher | **3.2** (193 / 61 days) |
+| 2 | Conversations a day | conversations started from ads ÷ whole days with ads | Meta | higher | **6.0** (193 / 32 days — ads ran on 32 of the 61 days); shown with spend per day (before $10.02) |
 | 3 | Bookings per 100 conversations (daily, rolling 7 days and month) | bookings made ÷ conversations from ads × 100 — do the messages turn into rentals? | app + Meta | higher | **9.3** (10 / 107, September) |
 | 4 | Return on ads | revenue ÷ ad spend in ₼ (1 $ = 1.70 ₼); all clients come from Instagram | app + Meta | higher | **4.7 ₼ per 1 ₼** (1630 / 343.55) |
+
+Split by role (KPI 1 and 2, last 7 whole days): the **main** ad vs the **second** ad (trial / runner-up / the owner's
+second post), using the role each ad had on each day (`ads/roles`). Baseline Aug–Sep — main = the ad with the biggest
+spend that day: $1.61 and 5.75 a day; second = the other ads: $2.75 and 0.75 a day (12 days with 2+ ads).
 
 Absolute numbers (bookings, revenue) only for whole periods — never daily:
 - every Monday: last week (Mon–Sun) vs baseline week (2.3 bookings / 380 ₼);
@@ -16,6 +20,7 @@ Absolute numbers (bookings, revenue) only for whole periods — never daily:
 Bookings count on the day they are **made** (date in the booking id); entries typed in later for past rentals are left out.
 
 Rules
+- "Per day" figures use whole days only (today is still running).
 - Periods: yesterday · last 7 days (today included) · month so far — never before 8 Dec 2026 (start of the new system).
 - KPI 3 and 4 are compared from day 7, so a few days cannot give a false −100 %; a partial week/month is not compared.
 - Every comparison shows the change against the baseline in % (🟢 better / 🔴 worse).
