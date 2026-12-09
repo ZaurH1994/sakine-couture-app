@@ -346,7 +346,17 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
     const stay = slots.find((x) => x !== mv);
     try {
       stay.slot = 0;
-      const r = await activate(1, { post: mv.post, name: mv.name }, S, creator, hist, dry);
+      // hand-made ads often use an ad-only copy of the photo, which Meta will not reuse — then use a profile post
+      // of the SAME dress (linked in the app's dress list), newest first
+      const tags = (await st.get("tags", { type: "json" })) || {}, dress = tags[mv.post];
+      const same = dress && dress !== "none" ? Object.keys(tags).filter((p) => tags[p] === dress && p !== mv.post) : [];
+      const order = [mv.post, ...same.sort((x, y) => (y > x ? 1 : -1))];
+      let r = null, lastErr = null;
+      for (const post of order) {
+        try { r = await activate(1, { post, name: mv.name }, S, creator, hist, dry); if (post !== mv.post) mv.post = post; break; }
+        catch (e) { lastErr = e; if (!/organic|not_boostable|instagram_story_id/i.test(String(e.message))) break; }
+      }
+      if (!r) throw lastErr || new Error("нет подходящего поста");
       if (r.adset !== (stay.adset || S.adsetId)) {
         if (!dry && r.adId !== mv.adId) await creator.setStatus(mv.adId, "PAUSED");
         pausedNow.add(mv.adId);
