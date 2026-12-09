@@ -86,6 +86,7 @@ export async function kpis(context, today) {
     roas: { m: am.spend ? bm.revenue / (am.spend * AZN) : null, base: B.roas,
       costPerBooking: bm.n ? am.spend * AZN / bm.n : null, baseCostPerBooking: B.costPerBooking },
     spend: { y: ay.spend, w: aw.spend, m: am.spend },
+    counts: { w: awc.conv, wDays: wdFull || 0 },
     roles: rs ? { main: { ...rs.main, base: BR.main }, second: { ...rs.second, base: BR.second } } : null,
     // KPI 3 (daily): bookings per 100 conversations — do the messages turn into rentals? (7 days and month, rolling)
     conversion: { w: aw.conv ? 100 * bw.n / aw.conv : null, m: am.conv ? 100 * bm.n / am.conv : null, base: B.conversion, wDays: days(w0, today) },
@@ -106,10 +107,13 @@ export function kpiText(k) {
   return [
     `🎯 <b>KPI</b> (сравнение с ${BASELINE.label}, когда реклама шла по-старому)`,
     `1️⃣ Цена переписки: вчера ${usd(k.cpc.y)} · 7 дн ${usd(k.cpc.w)} · месяц <b>${usd(k.cpc.m)}</b> — было ${usd(k.cpc.base)}${pct(k.cpc.m, k.cpc.base, true)}`,
+    // the number of messages next to their price, always against the average before (6.0 a day with ads)
+    `   Сообщений: вчера <b>${k.perDay.y}</b> (в среднем было ${k.perDay.base.toFixed(1)})${pct(k.perDay.y, k.perDay.base, false)}`
+      + ` · за ${k.counts.wDays} дн <b>${k.counts.w}</b> (было бы ${Math.round(k.perDay.base * k.counts.wDays)})${pct(k.counts.w, k.perDay.base * k.counts.wDays, false)}`,
     `2️⃣ Переписок в день: вчера ${k.perDay.y} · 7 дн ${k.perDay.w == null ? "—" : k.perDay.w.toFixed(1)} · месяц <b>${k.perDay.m == null ? "—" : k.perDay.m.toFixed(1)}</b> — было ${k.perDay.base.toFixed(1)} (в дни с рекламой)${pct(k.perDay.m, k.perDay.base, false)} · расход в день ${k.perDay.spendPerDay == null ? "—" : "$" + k.perDay.spendPerDay.toFixed(2)} — было $${(BASELINE.spendUsd / BASELINE.days).toFixed(2)}`,
     ...(k.roles ? [
-      `   🏆 Главное (7 дн): ${usd(k.roles.main.cpc)} за переписку${pct(k.roles.main.cpc, k.roles.main.base.cpc, true)} · ${k.roles.main.perDay == null ? "—" : k.roles.main.perDay.toFixed(1)} в день${pct(k.roles.main.perDay, k.roles.main.base.perDay, false)} — было ${usd(k.roles.main.base.cpc)} и ${k.roles.main.base.perDay.toFixed(1)}`,
-      `   🥈 Второе (7 дн): ${usd(k.roles.second.cpc)} за переписку${pct(k.roles.second.cpc, k.roles.second.base.cpc, true)} · ${k.roles.second.perDay == null ? "—" : k.roles.second.perDay.toFixed(1)} в день${pct(k.roles.second.perDay, k.roles.second.base.perDay, false)} — было ${usd(k.roles.second.base.cpc)} и ${k.roles.second.base.perDay.toFixed(1)}`,
+      `   🏆 Главное (7 дн): ${usd(k.roles.main.cpc)} за переписку${pct(k.roles.main.cpc, k.roles.main.base.cpc, true)} · сообщений ${k.roles.main.conv} (${k.roles.main.perDay == null ? "—" : k.roles.main.perDay.toFixed(1)} в день)${pct(k.roles.main.perDay, k.roles.main.base.perDay, false)} — было ${usd(k.roles.main.base.cpc)} и ${k.roles.main.base.perDay.toFixed(1)} в день`,
+      `   🥈 Второе (7 дн): ${usd(k.roles.second.cpc)} за переписку${pct(k.roles.second.cpc, k.roles.second.base.cpc, true)} · сообщений ${k.roles.second.conv} (${k.roles.second.perDay == null ? "—" : k.roles.second.perDay.toFixed(1)} в день)${pct(k.roles.second.perDay, k.roles.second.base.perDay, false)} — было ${usd(k.roles.second.base.cpc)} и ${k.roles.second.base.perDay.toFixed(1)} в день`,
     ] : []),
     `3️⃣ Брони на 100 переписок: 7 дн ${k.conversion.w == null ? "—" : k.conversion.w.toFixed(1)} · месяц <b>${k.conversion.m == null ? "—" : k.conversion.m.toFixed(1)}</b> — было ${k.conversion.base.toFixed(1)}${k.conversion.wDays >= 7 ? pct(k.conversion.m, k.conversion.base, false) : " (сравнение с 7-го дня)"}`,
     `4️⃣ Отдача рекламы: <b>${k.roas.m == null ? "—" : k.roas.m.toFixed(1) + " ₼"}</b> выручки на 1 ₼ рекламы — было ${k.roas.base.toFixed(1)} ₼${k.bookings.days >= 7 ? pct(k.roas.m, k.roas.base, false) : " (сравнение с 7-го дня)"}`

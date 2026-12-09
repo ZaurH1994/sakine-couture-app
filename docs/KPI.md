@@ -20,6 +20,7 @@ Absolute numbers (bookings, revenue) only for whole periods — never daily:
 Bookings count on the day they are **made** (date in the booking id); entries typed in later for past rentals are left out.
 
 Rules
+- **Messages always next to their price:** every cost-per-message figure is shown together with the number of messages and the average before (6.0 a day with ads), for the total and for the main / second ad.
 - "Per day" figures use whole days only (today is still running).
 - Periods: yesterday · last 7 days (today included) · month so far — never before 8 Dec 2026 (start of the new system).
 - KPI 3 and 4 are compared from day 7, so a few days cannot give a false −100 %; a partial week/month is not compared.
