@@ -144,7 +144,10 @@ export function rankPotential(cands, hist, avg, S, today) {
       if (h.spend < 2 * avg) s += 0.05;                                                       // barely tested: give it a chance
       return { ...c, score: s };
     })
-    .sort((a, b) => b.score - a.score);
+    // ties (e.g. no data yet) are never decided by list order: DM demand, then story results, then reactions,
+    // then the post advertised least so far
+    .sort((a, b) => (b.score - a.score) || ((b.demand || 0) - (a.demand || 0)) || ((b.story || 0) - (a.story || 0))
+      || ((b.organic || 0) - (a.organic || 0)) || (((hist[a.post] || {}).spend || 0) - ((hist[b.post] || {}).spend || 0)));
 }
 
 // ---------- applying ----------
@@ -181,19 +184,22 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
     const a = list.find((x) => ours.has(x.adset) && x.status !== "DELETED" && x.status !== "ARCHIVED");
     if (a) cands.push({ post, name: a.name, adId: a.id, adset: a.adset });
   }
-  if (canCreate(S)) {
-    try {
-      const posts = await loadCandidates(today);
-      const tags = (await st.get("tags", { type: "json" })) || {};
-      const demand = demandMap((await st.get("dm/stats", { type: "json" })) || {}, tags);
-      for (const p of posts) {
-        const organic = p.ins && p.ins.reach ? ((p.ins.saved || 0) + (p.ins.shares || 0)) / p.ins.reach : 0;
-        const c = cands.find((x) => x.post === p.id);
-        if (c) Object.assign(c, { organic, demand: demand[p.id] || 0 });
-        else cands.push({ post: p.id, name: `Пост ${human(p.ts.slice(0, 10))}`, organic, demand: demand[p.id] || 0, permalink: p.permalink });
-      }
-    } catch {}
-  }
+  // signals for EVERY candidate (also ads that already exist): reactions on the profile, DM demand for the dress.
+  // New posts become candidates only when new ads can be created.
+  try {
+    const posts = await loadCandidates(today);
+    const tags = (await st.get("tags", { type: "json" })) || {};
+    const demand = demandMap((await st.get("dm/stats", { type: "json" })) || {}, tags);
+    const dressOf = (post) => (tags[post] && tags[post] !== "none" ? tags[post] : null);
+    const dem = (post) => Math.max(demand[post] || 0, dressOf(post) ? demand[dressOf(post)] || 0 : 0);
+    for (const p of posts) {
+      const organic = p.ins && p.ins.reach ? ((p.ins.saved || 0) + (p.ins.shares || 0)) / p.ins.reach : 0;
+      const c = cands.find((x) => x.post === p.id);
+      if (c) Object.assign(c, { organic, demand: dem(p.id), ts: p.ts });
+      else if (canCreate(S)) cands.push({ post: p.id, name: `Пост ${human(p.ts.slice(0, 10))}`, organic, demand: dem(p.id), permalink: p.permalink, ts: p.ts });
+    }
+    for (const c of cands) if (c.demand == null) c.demand = dem(c.post);       // hand-made ads: DM demand of their dress
+  } catch {}
   // free pre-test: every post also runs as a story; messages per story (vs the average story) feed the choice of trials
   try {
     const { msgRate } = await import("./story-outcomes.mjs");
