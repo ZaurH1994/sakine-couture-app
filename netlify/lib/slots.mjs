@@ -15,7 +15,7 @@
 // After Meta verification each slot has its own ad set with half the daily money, so Meta cannot starve one ad.
 // Before verification no new ads can be made: both slots live in the one ad set, chosen among the ads that exist there.
 import { graph } from "./meta.mjs";
-import { botStore, bakuToday, addDays, human, send, tg, getPeople } from "./telegram.mjs";
+import { botStore, bakuToday, addDays, human, send, tg, getPeople, loadLatest } from "./telegram.mjs";
 import { loadCandidates, demandMap } from "./stories.mjs";
 import { AD_ACCOUNT, conv, getSettings, saveSettings, log } from "./ads.mjs";
 import { zernioOn } from "./zernio.mjs";
@@ -23,6 +23,13 @@ import { zernioOn } from "./zernio.mjs";
 const canCreate = (S) => !!S.appLive || zernioOn();
 
 export const SLOTS = 2;
+// The app's dress names are the one agreed name: a post linked to a dress (Telegram tagging or /api/tags) is called by it.
+export async function dressNamer(context) {
+  const st = botStore(context);
+  const [tags, doc] = await Promise.all([st.get("tags", { type: "json" }).then((t) => t || {}), loadLatest(context).catch(() => null)]);
+  const names = Object.fromEntries((((doc && doc.records) || {}).dresses || []).map((d) => [d.id, d.name]));
+  return (post, fallback) => { const d = tags[post]; return (d && d !== "none" && names[d]) || fallback; };
+}
 const CHALLENGE_DAYS = 7, CHALLENGE_MAX = 14, TRIED_COOLDOWN = 60, PRIOR = 8;
 const num = (x) => parseFloat(x) || 0;
 // conversations per $, pulled towards the average until there is evidence; 1.0 = average, 1.2 = 20% cheaper messages
@@ -159,6 +166,10 @@ export async function manageSlots(context, S, creator, { today, shouldRun, avg, 
       }
     } catch {}
   }
+  // one agreed name: the app's dress name wherever the post is linked to a dress
+  const named = await dressNamer(context).catch(() => (p, f) => f);
+  for (const c of cands) c.name = named(c.post, c.name);
+  for (const s of slots) s.name = named(s.post, s.name);
   const nameOf = (post) => (cands.find((c) => c.post === post) || {}).name || "пост";
 
   // 0) drop slots whose ad was deleted by hand
@@ -313,10 +324,11 @@ export async function startPick(context, chatId, kind = "new") {
   const st = botStore(context), S = await getSettings(st), today = bakuToday();
   if (!canCreate(S)) return "⏳ Выбор постов для рекламы заработает после верификации Meta.\nСейчас система сама держит в рекламе 2 лучших поста.";
   const posts = (await loadCandidates(today)).slice(0, 8);
-  await st.setJSON(PK(chatId), { kind, posts: [], offered: posts.map((p) => ({ id: p.id, name: `${p.kind === "VIDEO" ? "Рилс" : "Пост"} ${human(p.ts.slice(0, 10))}` })) });
+  const named = await dressNamer(context).catch(() => (p, f) => f);
+  await st.setJSON(PK(chatId), { kind, posts: [], offered: posts.map((p) => ({ id: p.id, name: named(p.id, `${p.kind === "VIDEO" ? "Рилс" : "Пост"} ${human(p.ts.slice(0, 10))}`) })) });
   for (const p of posts) {
     const kb = { inline_keyboard: [[{ text: "☑️ Выбрать", callback_data: `pk:${p.id}` }]] };
-    const cap = `${p.kind === "VIDEO" ? "🎬 Рилс" : "📷 Пост"} от ${human(p.ts.slice(0, 10))}`;
+    const cap = `${p.kind === "VIDEO" ? "🎬 Рилс" : "📷 Пост"} от ${human(p.ts.slice(0, 10))}${named(p.id, "") ? ` · «${named(p.id, "")}»` : ""}`;
     try { await tg("sendPhoto", { chat_id: chatId, photo: p.thumb || p.url, caption: cap, reply_markup: kb }); }
     catch { await send(chatId, `${cap}\n${p.permalink}`, { reply_markup: kb }); }
   }
