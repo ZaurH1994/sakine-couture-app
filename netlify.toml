@@ -1,7 +1,7 @@
 # Only the app itself (plus the privacy and data-deletion pages Meta requires) is published as web pages. Everything else in the repo
 # (the server code, SETUP.md, ...) stays private.
 [build]
-  command = "mkdir -p dist && cp index.html favicon.ico dist/ && cp public/* dist/"
+  command = "mkdir -p dist && cp index.html app.js favicon.ico dist/ && cp public/* dist/"
   publish = "dist"
 
 [functions]
@@ -15,6 +15,19 @@
     Cache-Control = "public, max-age=0, must-revalidate"
 
 [[headers]]
+  for = "/app.js"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"
+
+[[headers]]
   for = "/sw.js"
   [headers.values]
     Cache-Control = "public, max-age=0, must-revalidate"
+
+# The same strict security rule (CSP) as the new server (panel-sakine.zestudio.az): only the app's own files run,
+# no code written inside the page. Keeps the app proven for the move.
+[[headers]]
+  for = "/*"
+  [headers.values]
+    Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    X-Content-Type-Options = "nosniff"

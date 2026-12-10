@@ -6,10 +6,12 @@ import {
   store, json, checkKey, recordCount, bakuDay, listKeys,
   RECORD_LISTS, MAX_STATE_BYTES,
 } from "../lib/common.mjs";
+import { movedAway } from "../lib/common.mjs";
 
 const HASH = /^[0-9a-f]{64}$/;
 
 export default async (req, context) => {
+  if (req.method !== "GET" && (await movedAway(context))) return json({ error: "moved", to: "https://panel-sakine.zestudio.az/app/" }, 409);
   const denied = checkKey(req, "write");
   if (denied) return denied;
   const st = store(context);

@@ -2,6 +2,7 @@
 //   BASE=http://localhost:8888 WKEY=<test sync key> node tests/e2e-app-waves.cjs   (needs playwright)
 const { chromium, devices } = require('playwright');
 const B = process.env.BASE || 'http://localhost:8888', W = process.env.WKEY;
+const APP = process.env.APP || B;   // where the app page is (e.g. <server>/app on the ZeStudio server); /api/* always on BASE
 const out = []; let failed = 0;
 const check = (name, ok, info) => { out.push(`${ok ? 'PASS' : 'FAIL'}  ${name}${info != null ? '  — ' + info : ''}`); if (!ok) failed++; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -14,11 +15,13 @@ const day = (n) => iso(new Date(Date.now() + n * 864e5));
   const page = await ctx.newPage();
   const dialogs = []; page.on('dialog', async (d) => { dialogs.push(d.message().split('\n')[0]); await d.accept(); });
   page.on('pageerror', (e) => out.push('PAGE ERROR: ' + e.message));
+  // the app runs under a strict security rule (CSP): a blocked piece of code or a button without its action fails the test
+  page.on('console', (m) => { if (/Content Security Policy|No action for/.test(m.text())) { out.push('FAIL  CSP / action: ' + m.text().slice(0, 200)); failed++; } });
   // Meta ad spend is mocked (the local test site has no Meta key)
   let months = [{ month: '2026-08', usd: 118.7 }, { month: '2026-09', usd: 202.09 }, { month: day(0).slice(0, 7), usd: 4 }];
   await page.route('**/api/ads/monthly', (r) => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, months }) }));
 
-  await page.goto(B + '/'); await page.waitForFunction(() => typeof Cloud !== 'undefined');
+  await page.goto(APP + '/'); await page.waitForFunction(() => typeof Cloud !== 'undefined');
   await page.evaluate((k) => localStorage.setItem('atelier.cloud.key', k), W);   // app connected to the (test) cloud
   // ---- seed fake data through the app itself
   await page.evaluate(async ({ d }) => {
@@ -154,8 +157,8 @@ const day = (n) => iso(new Date(Date.now() + n * 864e5));
   // LOAD_FAILED banner + file restore clears it
   const p2 = await ctx.newPage(); p2.on('dialog', (d) => d.accept());
   await page.close();                                     // close first: closing saves the old data
-  await p2.goto(B + '/favicon.ico'); await p2.evaluate(() => localStorage.setItem('atelier.v2', '{broken'));
-  await p2.goto(B + '/'); await sleep(1500);
+  await p2.goto(APP + '/favicon.ico'); await p2.evaluate(() => localStorage.setItem('atelier.v2', '{broken'));
+  await p2.goto(APP + '/'); await sleep(1500);
   check('Unreadable data → red banner shown', await p2.isVisible('#loadFailBanner'));
   check('Unreadable data kept in a separate copy for download', await p2.evaluate(() => localStorage.getItem('atelier.v2.corrupt') === '{broken'));
   const okSave = await p2.evaluate(() => save());

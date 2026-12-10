@@ -2,7 +2,7 @@
 // without signal the last saved copy of the app opens instead of Safari's error page.
 // Server functions (/api/, /.netlify/) are never cached.
 const CACHE = "sakine-v1";
-const CORE = ["./", "./index.html", "./manifest.json", "./icon-180.png", "./favicon.ico"];
+const CORE = ["./", "./index.html", "./app.js", "./manifest.json", "./icon-180.png", "./favicon.ico"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(CORE)).catch(() => {}));

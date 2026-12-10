@@ -2,6 +2,7 @@
 //   BASE=<url> WKEY=<sync key> AKEY=<analytics key> SHOTS=<folder> node tests/e2e-cloud-sync.cjs   (needs playwright)
 const { chromium, devices } = require('playwright');
 const B = process.env.BASE || 'http://localhost:8888';
+const APP = process.env.APP || B;   // where the app page is (e.g. <server>/app on the ZeStudio server); /api/* always on BASE
 const W = process.env.WKEY, A = process.env.AKEY;
 const out = []; let failed = 0;
 const check = (name, cond, info) => { out.push(`${cond ? 'PASS' : 'FAIL'}  ${name}${info ? '  — ' + info : ''}`); if(!cond) failed++; };
@@ -17,7 +18,9 @@ async function newPhone(browser){
   page.on('dialog', async d => { page.dialogs.push(d.type() + ': ' + d.message().split('\n')[0]);
     if(d.type() === 'prompt') await d.accept(page.answer || d.defaultValue()); else await d.accept(); });
   page.on('pageerror', e => out.push('PAGE ERROR: ' + e.message));
-  await page.goto(B + '/'); await page.waitForFunction(() => typeof Cloud !== 'undefined');
+  // the app runs under a strict security rule (CSP): a blocked piece of code or a button without its action fails the test
+  page.on('console', (m) => { if (/Content Security Policy|No action for/.test(m.text())) { out.push('FAIL  CSP / action: ' + m.text().slice(0, 200)); failed++; } });
+  await page.goto(APP + '/'); await page.waitForFunction(() => typeof Cloud !== 'undefined');
   return { ctx, page };
 }
 const cloudState = page => page.evaluate(() => JSON.parse(localStorage.getItem('atelier.cloud.status') || '{}'));
@@ -111,7 +114,7 @@ async function enterKey(page, key){
   await sleep(800);
   await page.close(); await ctx.setOffline(false);
   const page2 = await ctx.newPage(); page2.on('dialog', d => d.accept());
-  await page2.goto(B + '/');
+  await page2.goto(APP + '/');
   const st0 = await cloudState(page2);
   check('Reopened: status shows changes are waiting (not "all in cloud")', st0.state !== 'ok', st0.state);
   s = await waitState(page2, ['ok'], 25000);
@@ -139,9 +142,9 @@ async function enterKey(page, key){
 
   await page2.close();
   const page3 = await ctx.newPage(); page3.dialogs = []; page3.on('dialog', async d => { page3.dialogs.push(d.message().split('\n')[0]); await d.accept(); });
-  await page3.goto(B + '/favicon.ico');                       /* same site, app not running */
+  await page3.goto(APP + '/favicon.ico');                       /* same site, app not running */
   await page3.evaluate(() => { localStorage.setItem('atelier.v2', '{broken json'); });
-  await page3.goto(B + '/'); await sleep(5000);
+  await page3.goto(APP + '/'); await sleep(5000);
   p = await api('/api/ping', W);
   check('Unreadable phone data (LOAD_FAILED) → nothing sent', p.json.latest.counts.bookings === 1 && await page3.evaluate(() => LOAD_FAILED === true), page3.dialogs[0]);
   check('…broken local data is left untouched', await page3.evaluate(() => localStorage.getItem('atelier.v2') === '{broken json'));

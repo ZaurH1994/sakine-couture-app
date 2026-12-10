@@ -4,6 +4,7 @@ import { botStore, send, bakuToday, addDays, getPeople } from "../lib/telegram.m
 import { graph, IG_USER_ID } from "../lib/meta.mjs";
 import { learnFromStories, makePlan, yesterdayStories, loadCandidates } from "../lib/stories.mjs";
 import { kpis, kpiText, periodText } from "../lib/kpi.mjs";
+import { movedAway } from "../lib/common.mjs";
 
 const AD_ACCOUNT = "act_595503193240347";
 const MSG = "onsite_conversion.messaging_conversation_started_7d";
@@ -92,6 +93,7 @@ export async function morningReport(context) {
 }
 
 export default async (req, context) => {
+  if (await movedAway(context)) return new Response("moved to the ZeStudio server");
   const people = await getPeople(botStore(context));
   if (!people.length) return new Response("no owner yet");
   const text = await morningReport(context);

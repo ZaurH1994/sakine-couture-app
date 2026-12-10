@@ -24,6 +24,15 @@ export function store(context) {
   return getStore({ name, consistency: "strong" });
 }
 
+// After the move to the ZeStudio server a "moved" mark in the bot's store makes Netlify stand still: scheduled jobs do
+// nothing and the old app address no longer accepts saves, so two systems never act at once. The box (the same code on the
+// server, SAKINE_BOX=1) ignores the mark. Set / removed only on switch day (through /api/transfer).
+export async function movedAway(context) {
+  if (env("SAKINE_BOX")) return false;
+  const name = deployContext(context) === "production" ? "sakine-bot" : "sakine-bot-preview";
+  try { return !!(await getStore({ name, consistency: "strong" }).get("moved", { type: "json" })); } catch { return false; }
+}
+
 export function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,

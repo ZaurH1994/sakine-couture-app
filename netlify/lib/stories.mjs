@@ -303,7 +303,8 @@ function slim(m) { return m && { id: m.id, kind: m.kind, url: m.url, thumb: m.th
 // Reels go to Instagram through our own address (/sv/…): Instagram refuses to re-download its own reel files
 // for a story (error 2207076), but accepts the same video from a normal web address.
 export function storyVideoUrl(id) {
-  const base = process.env.URL || "https://theleylicouture.netlify.app";
+  // on the ZeStudio server: STORY_VIDEO_BASE = https://panel-sakine.zestudio.az/api/public (the API forwards /api/public/sv/…)
+  const base = process.env.STORY_VIDEO_BASE || process.env.URL || "https://theleylicouture.netlify.app";
   const sig = createHmac("sha256", process.env.SAKINE_SYNC_WRITE_KEY || "").update("story-video:" + id).digest("hex").slice(0, 32);
   return `${base}/sv/${id}?s=${sig}`;
 }
