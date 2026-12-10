@@ -13,6 +13,12 @@ financial and technical KPIs will be added next to them later. They will also go
 Diagnostics under KPI 1 (why the price is what it is): **price per 1000 views** (before $1.50, lower is better) and
 **messages per 1000 views** (before 0.91, higher is better). Cost per message = price per 1000 views ÷ messages per 1000 views.
 
+| 5 | Profile visits per 1000 views (+ visits a day) | Instagram account: profile visits ÷ views × 1000 | Instagram | higher | **50.3** per 1000 · 325 a day (Aug–Sep, 60 days) |
+| 6 | New followers a day (+ unfollows, net growth) | Instagram account: follows / unfollows | Instagram | higher | **+7.8** a day, net **+5.7** |
+
+KPI 5-6 are account-wide (organic + ads). In Aug–Sep the ads were set to bring **profile visits**; now they are set to bring
+**messages** - so fewer profile visits and followers from ads is expected and is not the goal; the KPIs show the trade-off.
+
 Split by role (KPI 1 and 2, last 7 whole days): the **main** ad vs the **second** ad (trial / runner-up / the owner's
 second post), using the role each ad had on each day (`ads/roles`). Baseline Aug–Sep — main = the ad with the biggest
 spend that day: $1.61 and 5.75 a day; second = the other ads: $2.75 and 0.75 a day (12 days with 2+ ads).

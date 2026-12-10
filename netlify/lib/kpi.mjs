@@ -7,7 +7,8 @@
 import { graph } from "./meta.mjs";
 import { AD_ACCOUNT, conv } from "./ads.mjs";
 import { addDays, loadLatest } from "./telegram.mjs";
-import { BASELINE, NEW_SINCE, BASELINE_SEP_CONVERSATIONS, BASELINE_ROLES, BASELINE_VIEWS } from "./history.mjs";
+import { BASELINE, NEW_SINCE, BASELINE_SEP_CONVERSATIONS, BASELINE_ROLES, BASELINE_VIEWS, BASELINE_PROFILE } from "./history.mjs";
+import { IG_USER_ID } from "./meta.mjs";
 import { botStore } from "./telegram.mjs";
 
 const AZN = 1.7;
@@ -48,6 +49,19 @@ async function ads(since, until) {
   const r = (j.data && j.data[0]) || {};
   return { spend: num(r.spend), conv: conv(r), views: num(r.impressions) };
 }
+// Instagram account (organic + ads): profile visits, views, new followers and unfollows for whole Baku days [since, until]
+const bakuMidnight = (iso) => Math.floor(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10), -4) / 1000);
+export async function profileStats(since, until) {
+  const range = { period: "day", metric_type: "total_value", since: bakuMidnight(since), until: bakuMidnight(addDays(until, 1)) };
+  const [a, f] = await Promise.all([
+    graph(`${IG_USER_ID}/insights`, { ...range, metric: "profile_views,views" }),
+    graph(`${IG_USER_ID}/insights`, { ...range, metric: "follows_and_unfollows", breakdown: "follow_type" }),
+  ]);
+  const v = Object.fromEntries((a.data || []).map((m) => [m.name, num(m.total_value && m.total_value.value)]));
+  const res = (((f.data || [])[0] || {}).total_value || {}).breakdowns?.[0]?.results || [];
+  const by = Object.fromEntries(res.map((r) => [r.dimension_values[0], num(r.value)]));
+  return { profileViews: v.profile_views || 0, views: v.views || 0, follows: by.FOLLOWER || 0, unfollows: by.NON_FOLLOWER || 0 };
+}
 // a booking counts on the day it was MADE (the app's ids start with the creation time); entries typed in afterwards
 // for rentals that had already happened are left out
 export const madeOn = (b) => { const t = parseInt(String(b.id || "").slice(0, 8), 36); return t > 1.6e12 ? new Date(t + 4 * 3600000).toISOString().slice(0, 10) : null; };
@@ -68,6 +82,7 @@ export async function kpis(context, today) {
     full(w0) ? roleSplit(context, w0, y).catch(() => null) : null,
     full(m0) ? ads(m0, y) : { spend: 0, conv: 0 }, full(w0) ? ads(w0, y) : { spend: 0, conv: 0 }]);
   const mdFull = full(m0) ? days(m0, y) : 0, wdFull = full(w0) ? days(w0, y) : 0;
+  const [py, pm] = await Promise.all([profileStats(y, y).catch(() => null), full(m0) ? profileStats(m0, y).catch(() => null) : null]);
   const rec = doc && doc.records;
   const bm = bookingsIn(rec, m0, today), bw = bookingsIn(rec, w0, today);
   // the previous full week (Mon–Sun) and the previous month, for the weekly / monthly absolute comparison
@@ -86,6 +101,13 @@ export async function kpis(context, today) {
     roas: { m: am.spend ? bm.revenue / (am.spend * AZN) : null, base: B.roas,
       costPerBooking: bm.n ? am.spend * AZN / bm.n : null, baseCostPerBooking: B.costPerBooking },
     spend: { y: ay.spend, w: aw.spend, m: am.spend },
+    profile: (() => {
+      const B = BASELINE_PROFILE, per = (p) => (p && p.views ? 1000 * p.profileViews / p.views : null);
+      return { y: py, m: pm, mDays: mdFull, perK: { y: per(py), m: per(pm), base: 1000 * B.profileViews / B.views },
+        visitsPerDay: { m: pm && mdFull ? pm.profileViews / mdFull : null, base: B.profileViews / B.days },
+        followsPerDay: { m: pm && mdFull ? pm.follows / mdFull : null, base: B.follows / B.days },
+        netPerDay: { m: pm && mdFull ? (pm.follows - pm.unfollows) / mdFull : null, base: (B.follows - B.unfollows) / B.days } };
+    })(),
     // the two parts of the cost per message: price of 1000 views × how many of 1000 viewers write
     views: {
       cpm: { y: ay.views ? 1000 * ay.spend / ay.views : null, m: am.views ? 1000 * am.spend / am.views : null, base: 1000 * BASELINE.spendUsd / BASELINE_VIEWS.impressions },
@@ -108,6 +130,7 @@ const pct = (now, base, lowerIsBetter) => {
   return ` ${good ? "🟢" : "🔴"} ${d > 0 ? "+" : ""}${Math.round(d * 100)}%`;
 };
 const usd = (x) => (x == null ? "—" : "$" + x.toFixed(2));
+const fx = (x, d) => (x == null ? "—" : x.toFixed(d));
 export function kpiText(k) {
   return [
     `🎯 <b>KPI</b> (сравнение с ${BASELINE.label}, когда реклама шла по-старому)`,
@@ -129,6 +152,10 @@ export function kpiText(k) {
     `3️⃣ Брони на 100 переписок: 7 дн ${k.conversion.w == null ? "—" : k.conversion.w.toFixed(1)} · месяц <b>${k.conversion.m == null ? "—" : k.conversion.m.toFixed(1)}</b> — было ${k.conversion.base.toFixed(1)}${k.conversion.wDays >= 7 ? pct(k.conversion.m, k.conversion.base, false) : " (сравнение с 7-го дня)"}`,
     `4️⃣ Отдача рекламы: <b>${k.roas.m == null ? "—" : k.roas.m.toFixed(1) + " ₼"}</b> выручки на 1 ₼ рекламы — было ${k.roas.base.toFixed(1)} ₼${k.bookings.days >= 7 ? pct(k.roas.m, k.roas.base, false) : " (сравнение с 7-го дня)"}`
       + `${k.roas.costPerBooking != null ? ` · реклама на бронь ${k.roas.costPerBooking.toFixed(0)} ₼ (было ${k.roas.baseCostPerBooking.toFixed(0)} ₼)` : ""}`,
+    `5️⃣ Визиты в профиль на 1000 показов: вчера ${fx(k.profile.perK.y, 1)} · месяц <b>${fx(k.profile.perK.m, 1)}</b> — было ${k.profile.perK.base.toFixed(1)}${pct(k.profile.perK.m, k.profile.perK.base, false)}`
+      + ` · визитов в день ${fx(k.profile.visitsPerDay.m, 0)} (было ${k.profile.visitsPerDay.base.toFixed(0)})${pct(k.profile.visitsPerDay.m, k.profile.visitsPerDay.base, false)}`,
+    `6️⃣ Подписчики: вчера +${k.profile.y ? k.profile.y.follows : "—"} / −${k.profile.y ? k.profile.y.unfollows : "—"} · в день <b>+${fx(k.profile.followsPerDay.m, 1)}</b> (было +${k.profile.followsPerDay.base.toFixed(1)})${pct(k.profile.followsPerDay.m, k.profile.followsPerDay.base, false)}`
+      + ` · чистый рост в день ${fx(k.profile.netPerDay.m, 1)} (было ${k.profile.netPerDay.base.toFixed(1)})${pct(k.profile.netPerDay.m, k.profile.netPerDay.base, false)}`
   ].join("\n");
 }
 // absolute numbers only for whole periods: every Monday (last week) and on the 1st (last month)

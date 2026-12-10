@@ -27,7 +27,10 @@ export const BASELINE = {
 // cost per conversation $1.66 · 3.2 conversations a day · 10 bookings / 1630 ₼ a month · 4.7 ₼ per 1 ₼ of ads
 export const NEW_SINCE = "2026-12-08";
 // Views behind the baseline (Aug–Sep 2026): 213,251 views → $1.50 per 1000 views, 0.91 messages per 1000 views
-export const BASELINE_VIEWS = { impressions: 213251 };                  // the new system started
+export const BASELINE_VIEWS = { impressions: 213251 };
+// Instagram account, 1 Aug - 29 Sep 2026 (60 days; ads then were set to bring profile visits):
+// 19,504 profile visits from 387,852 views (50.3 per 1000), 465 new followers and 124 unfollows
+export const BASELINE_PROFILE = { days: 60, profileViews: 19504, views: 387852, follows: 465, unfollows: 124 };                  // the new system started
 // Main vs second ad before the new system (Aug–Sep, 32 days with ads; one ad on 20 days, 2–3 ads on 12 days).
 // "Main" = the ad with the biggest spend that day, "second" = the other ads.
 export const BASELINE_ROLES = {
