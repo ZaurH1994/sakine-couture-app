@@ -3,8 +3,10 @@
 import { manage, seasonPrompts } from "../lib/ads.mjs";
 import { writer } from "../lib/ads-write.mjs";
 import { botStore, getPeople, send } from "../lib/telegram.mjs";
+import { movedAway } from "../lib/common.mjs";
 
 export default async (req, context) => {
+  if (await movedAway(context)) return new Response("moved to the ZeStudio server");
   try { await seasonPrompts(context); } catch {}
   try {
     const r = await manage(context, writer);

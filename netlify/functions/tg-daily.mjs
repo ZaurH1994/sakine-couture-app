@@ -4,6 +4,7 @@ import { botStore, send, bakuToday, addDays, getPeople } from "../lib/telegram.m
 import { graph, IG_USER_ID } from "../lib/meta.mjs";
 import { learnFromStories, makePlan, yesterdayStories, loadCandidates } from "../lib/stories.mjs";
 import { kpis, kpiText, periodText } from "../lib/kpi.mjs";
+import { movedAway } from "../lib/common.mjs";
 
 const AD_ACCOUNT = "act_595503193240347";
 const MSG = "onsite_conversion.messaging_conversation_started_7d";
@@ -23,6 +24,16 @@ export async function morningReport(context) {
     // daily record of the 4 KPIs (for the trend and, later, the website dashboard) — never overwritten
     const hist = (await st.get("kpi/daily", { type: "json" })) || {};
     if (!hist[today]) { hist[today] = k; await st.setJSON("kpi/daily", hist); }
+    // volume first: messages make bookings. Fewer messages than the old average 2 days in a row → say so and why
+    const prev = hist[addDays(today, -1)], y2 = prev && prev.perDay ? prev.perDay.y : null, y1 = k.perDay.y, base = k.perDay.base;
+    if (y1 != null && y2 != null && y1 < base && y2 < base) {
+      const S = (await st.get("ads/settings", { type: "json" })) || {};
+      const budget = S.lastDaily || 0, spentY = k.spend.y || 0;
+      const why = budget && spentY < 0.8 * budget
+        ? `Meta потратила меньше бюджета ($${spentY.toFixed(2)} из $${budget.toFixed(2)}) — недоставка, система добавит недостающее в следующие дни`
+        : `бюджет потрачен ($${spentY.toFixed(2)}), значит объявления приносят меньше сообщений — система проверит объявления и время показа`;
+      L.push(`⚠️ <b>Мало сообщений 2 дня подряд:</b> ${y2} и ${y1} (обычно было ${base.toFixed(1)} в день). Причина: ${why}.`, "");
+    }
   } catch (e) { L.push("🎯 KPI: нет данных (" + String(e.message).slice(0, 60) + ")", ""); }
   try {
     const j = await graph(`${IG_USER_ID}/insights`, { metric: "reach,profile_views,accounts_engaged", metric_type: "total_value", period: "day", since: bakuMidnight(y), until: bakuMidnight(today) });
@@ -54,6 +65,12 @@ export async function morningReport(context) {
       L.push(`📣 <b>Реклама сегодня</b> (бюджет $${(S.lastDaily || 0).toFixed(2)}):`);
       for (const x of S.todayPlan) L.push(`• «${x.name}»${x.budget != null ? ` — $${x.budget.toFixed(2)}` : ""} — ${x.why}`);
       if (S.todayPlanNote) L.push(`  ${S.todayPlanNote}`);
+      if (S.pace) {
+        const pc = Math.round(100 * S.pace.forecast / S.pace.cap);
+        L.push(`📅 Месяц: потрачено $${S.pace.spent.toFixed(2)} из $${S.pace.cap} · прогноз к концу месяца $${S.pace.forecast.toFixed(0)} (${pc}%)`
+          + ` · Meta тратит ${Math.round(S.pace.delivery * 100)}% выделенного${S.pace.delivery < 0.95 ? " — бюджет поднят, чтобы потратить план" : ""}`);
+        if (pc < 95) L.push(`⚠️ Прогноз: к концу месяца останется ≈$${(S.pace.cap - S.pace.forecast).toFixed(0)}. Система поднимает дневной бюджет постепенно (до +30% в день), без «слива» в последний день.`);
+      }
     } else if (S.paused) L.push("📣 Реклама на паузе.");
   } catch {}
   try {
@@ -76,6 +93,7 @@ export async function morningReport(context) {
 }
 
 export default async (req, context) => {
+  if (await movedAway(context)) return new Response("moved to the ZeStudio server");
   const people = await getPeople(botStore(context));
   if (!people.length) return new Response("no owner yet");
   const text = await morningReport(context);

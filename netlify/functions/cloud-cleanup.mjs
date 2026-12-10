@@ -5,6 +5,7 @@
 //   and from the latest state, instead of living on in old copies forever.
 import { store, listKeys } from "../lib/common.mjs";
 import { bakuToday, addDays } from "../lib/telegram.mjs";
+import { movedAway } from "../lib/common.mjs";
 
 export async function cleanup(context, { dry = false, st: testStore = null, today: testToday = null } = {}) {
   const st = testStore || store(context);
@@ -33,6 +34,6 @@ export async function cleanup(context, { dry = false, st: testStore = null, toda
   return { snapshotsKept: keep.length, snapshotsRemoved: drop.length, photosKept: photos.length - unused.length, photosRemoved: unused.length };
 }
 
-export default async (req, context) => new Response(JSON.stringify(await cleanup(context).catch((e) => ({ error: e.message }))));
+export default async (req, context) => (await movedAway(context)) ? new Response("moved to the ZeStudio server") : new Response(JSON.stringify(await cleanup(context).catch((e) => ({ error: e.message }))));
 
 export const config = { schedule: "13 3 * * 0" };

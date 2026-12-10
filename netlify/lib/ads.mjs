@@ -50,6 +50,22 @@ export function plannedDaily(cap, spent, today, blocked = () => false, weights =
   if (daily < MIN_DAILY) daily = left >= MIN_DAILY ? MIN_DAILY : 0;
   return Math.floor(daily * 100) / 100;
 }
+// Month-end forecast: plays the remaining days with the same rules (weekday plan, Meta's real delivery rate,
+// +30% / −25% steps, never more than half of what is left in one day) — so a shortfall is seen early, not on the 31st.
+export function forecastMonth({ cap, spent, today, last = 0, delivery = 1, weights = WEIGHT, blocked = () => false }) {
+  let sp = spent, prev = last;
+  for (let d = today; d <= monthEnd(today); d = addDays(d, 1)) {
+    if (blocked(d)) continue;
+    let b = plannedDaily(cap, sp, d, blocked, weights);
+    if (!(b > 0)) continue;
+    if (delivery < 1) b /= delivery;
+    if (prev > 0) b = Math.min(prev * 1.3, Math.max(prev * 0.75, b));
+    const left = Math.max(0, cap - sp);
+    b = Math.min(b, d === monthEnd(d) ? left : left / 2);
+    prev = b; sp += Math.min(b * delivery, cap - sp);
+  }
+  return Math.min(cap, sp);
+}
 export async function monthSpend() {
   const j = await graph(`${AD_ACCOUNT}/insights`, { fields: "spend", date_preset: "this_month" });
   return num(j.data && j.data[0] && j.data[0].spend);
@@ -247,13 +263,33 @@ export async function manage(context, creator, { dry = false } = {}) {
   let L = S.learn && S.learn.day === today ? S.learn : null;
   if (!L) { try { L = { ...(await learn(today)), day: today }; } catch { L = { weights: { ...WEIGHT }, weakHours: [], trend: 1, learned: false, day: today }; } }
   let daily = shouldRun ? plannedDaily(S.monthlyCap, spent, today, blocked, L.weights) : 0;
+  // How much of the budget Meta actually spends (last 7 days: real spend ÷ budget set). If Meta spends only 80% of what
+  // it is given, the budget is set 1/0.8 higher so the money planned for the day is really spent - otherwise money would
+  // be left at the end of the month. Between 60% and 110%; needs 3+ days of history.
+  const budgetLog = { ...(S.budgetLog || {}) };
+  let delivery = 1, pace = null;
+  try {
+    const j = await graph(`${AD_ACCOUNT}/insights`, { fields: "spend", time_increment: 1, limit: 31,
+      time_range: JSON.stringify({ since: addDays(today, -7), until: addDays(today, -1) }) });
+    let got = 0, set = 0, n = 0;
+    for (const r of j.data || []) { const b = budgetLog[r.date_start]; if (b > 0) { got += num(r.spend); set += b; n++; } }
+    if (n >= 3 && set > 0) delivery = Math.min(1.1, Math.max(0.6, got / set));
+    // forecast: spent so far + what is left, as Meta is likely to deliver it
+    const left = Math.max(0, S.monthlyCap - spent);
+    pace = { delivery: Number(delivery.toFixed(2)), forecast: Number(forecastMonth({ cap: S.monthlyCap, spent, today, last: S.lastDaily || 0, delivery, weights: L.weights, blocked }).toFixed(2)),
+      cap: S.monthlyCap, spent: Number(spent.toFixed(2)) };
+  } catch {}
   if (daily > 0) {
     daily *= L.trend || 1;                                                      // lean into a good streak, ease off a bad one
+    if (delivery < 1) daily /= delivery;                                        // Meta under-spends → ask for more so the plan is met
     if (S.lastDaily > 0) daily = Math.min(S.lastDaily * 1.3, Math.max(S.lastDaily * 0.75, daily));  // big jumps restart Meta's learning
     const left = Math.max(0, S.monthlyCap - spent);
     daily = Math.floor(Math.min(daily, today === monthEnd(today) ? left : left / 2) * 100) / 100;  // at most half of what is left (except the last day)
     if (daily < MIN_DAILY) daily = left >= MIN_DAILY ? MIN_DAILY : 0;
   }
+  if (daily > 0) budgetLog[today] = daily;
+  S.budgetLog = Object.fromEntries(Object.keys(budgetLog).sort().slice(-40).map((d) => [d, budgetLog[d]]));
+  S.pace = pace;
   // 3) the two ad places: owner's chosen posts, or the proven post + a challenger (see slots.mjs)
   try { changes.push(...(await manageSlots(context, S, creator, { today, shouldRun, avg: L.cpc || 1.5, dry }))); }
   catch (e) { changes.push("⚠️ объявления не проверены: " + String(e.message).slice(0, 100)); }
@@ -302,7 +338,7 @@ export async function manage(context, creator, { dry = false } = {}) {
     } catch {}
     await saveSettings(st, { slots: S.slots || [], activeAds: S.activeAds || [], adPosts: S.adPosts || {}, adsetsInUse: S.adsetsInUse, adset2Id: S.adset2Id || null,
       pending: S.pending || null, queue: S.queue || [], tried: S.tried || {}, extendedOn: S.extendedOn || null, remindedFor: S.remindedFor || null,
-      equalUntil: S.equalUntil || null, todayPlan: S.todayPlan || [], todayPlanNote: S.todayPlanNote || "", noMove: S.noMove || {}, lastRun: today, lastDaily: daily, learn: L, brake: null, lastSplitText: S.lastSplitText || null, perSet: split ? perSet : null });
+      equalUntil: S.equalUntil || null, budgetLog: S.budgetLog || {}, pace: S.pace || null, todayPlan: S.todayPlan || [], todayPlanNote: S.todayPlanNote || "", noMove: S.noMove || {}, lastRun: today, lastDaily: daily, learn: L, brake: null, lastSplitText: S.lastSplitText || null, perSet: split ? perSet : null });
     for (const c of changes) await log(st, c);
   }
   return { spent, daily, perAdset: mainBudget, perSet, adsets: S.adsetsInUse, slots: S.slots, changes, learn: L };

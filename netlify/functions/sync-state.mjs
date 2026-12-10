@@ -3,13 +3,15 @@
 //                     photos must already be uploaded via /api/photo/:hash
 //   GET  (write key)  read the latest state, or ?date=YYYY-MM-DD for a daily snapshot
 import {
-  store, json, checkKey, recordCount, bakuDay, listKeys,
+  store, json, checkKey, recordCount, ownRecordCount, bakuDay, listKeys,
   RECORD_LISTS, MAX_STATE_BYTES,
 } from "../lib/common.mjs";
+import { movedAway } from "../lib/common.mjs";
 
 const HASH = /^[0-9a-f]{64}$/;
 
 export default async (req, context) => {
+  if (req.method !== "GET" && (await movedAway(context))) return json({ error: "moved", to: "https://panel-sakine.zestudio.az/app/" }, 409);
   const denied = checkKey(req, "write");
   if (denied) return denied;
   const st = store(context);
@@ -43,7 +45,8 @@ export default async (req, context) => {
   const incomingCount = recordCount(records);
 
   // Never let an empty or failed phone wipe the cloud copy.
-  if (incomingCount === 0 && previous && recordCount(previous.records) > 0)
+  // (a new phone holds only the app's automatic ad-spend expenses: that counts as empty too)
+  if (ownRecordCount(records) === 0 && previous && ownRecordCount(previous.records) > 0)
     return json({ error: "refused_empty", detail: "cloud copy has data; an empty state is not saved" }, 409);
 
   // Every photo referenced must already be stored, so the cloud copy is always complete.

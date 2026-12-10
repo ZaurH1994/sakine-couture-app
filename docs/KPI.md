@@ -10,6 +10,15 @@ financial and technical KPIs will be added next to them later. They will also go
 | 3 | Bookings per 100 conversations (daily, rolling 7 days and month) | bookings made ÷ conversations from ads × 100 — do the messages turn into rentals? | app + Meta | higher | **9.3** (10 / 107, September) |
 | 4 | Return on ads | revenue ÷ ad spend in ₼ (1 $ = 1.70 ₼); all clients come from Instagram | app + Meta | higher | **4.7 ₼ per 1 ₼** (1630 / 343.55) |
 
+Diagnostics under KPI 1 (why the price is what it is): **price per 1000 views** (before $1.50, lower is better) and
+**messages per 1000 views** (before 0.91, higher is better). Cost per message = price per 1000 views ÷ messages per 1000 views.
+
+| 5 | Profile visits per 1000 views (+ visits a day) | Instagram account: profile visits ÷ views × 1000 | Instagram | higher | **50.3** per 1000 · 325 a day (Aug–Sep, 60 days) |
+| 6 | New followers a day (+ unfollows, net growth) | Instagram account: follows / unfollows | Instagram | higher | **+7.8** a day, net **+5.7** |
+
+KPI 5-6 are account-wide (organic + ads). In Aug–Sep the ads were set to bring **profile visits**; now they are set to bring
+**messages** - so fewer profile visits and followers from ads is expected and is not the goal; the KPIs show the trade-off.
+
 Split by role (KPI 1 and 2, last 7 whole days): the **main** ad vs the **second** ad (trial / runner-up / the owner's
 second post), using the role each ad had on each day (`ads/roles`). Baseline Aug–Sep — main = the ad with the biggest
 spend that day: $1.61 and 5.75 a day; second = the other ads: $2.75 and 0.75 a day (12 days with 2+ ads).
@@ -20,6 +29,7 @@ Absolute numbers (bookings, revenue) only for whole periods — never daily:
 Bookings count on the day they are **made** (date in the booking id); entries typed in later for past rentals are left out.
 
 Rules
+- **Messages always next to their price:** every cost-per-message figure is shown together with the number of messages and the average before (6.0 a day with ads), for the total and for the main / second ad.
 - "Per day" figures use whole days only (today is still running).
 - Periods: yesterday · last 7 days (today included) · month so far — never before 8 Dec 2026 (start of the new system).
 - KPI 3 and 4 are compared from day 7, so a few days cannot give a false −100 %; a partial week/month is not compared.

@@ -4,8 +4,10 @@
 // Photos are stored once per content fingerprint and never deleted, so every
 // daily snapshot can always be restored with its photos.
 import { store, json, checkKey, sha256hex, MAX_PHOTO_BYTES } from "../lib/common.mjs";
+import { movedAway } from "../lib/common.mjs";
 
 export default async (req, context) => {
+  if (req.method !== "GET" && (await movedAway(context))) return json({ error: "moved", to: "https://panel-sakine.zestudio.az/app/" }, 409);
   const denied = checkKey(req, "write");
   if (denied) return denied;
   const hash = String((context.params && context.params.hash) || "");
