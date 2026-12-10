@@ -25,7 +25,9 @@ export const BASELINE = {
                                                          // entries typed in later for past rentals are left out)
 };
 // cost per conversation $1.66 · 3.2 conversations a day · 10 bookings / 1630 ₼ a month · 4.7 ₼ per 1 ₼ of ads
-export const NEW_SINCE = "2026-12-08";                  // the new system started
+export const NEW_SINCE = "2026-12-08";
+// Views behind the baseline (Aug–Sep 2026): 213,251 views → $1.50 per 1000 views, 0.91 messages per 1000 views
+export const BASELINE_VIEWS = { impressions: 213251 };                  // the new system started
 // Main vs second ad before the new system (Aug–Sep, 32 days with ads; one ad on 20 days, 2–3 ads on 12 days).
 // "Main" = the ad with the biggest spend that day, "second" = the other ads.
 export const BASELINE_ROLES = {

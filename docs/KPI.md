@@ -10,6 +10,9 @@ financial and technical KPIs will be added next to them later. They will also go
 | 3 | Bookings per 100 conversations (daily, rolling 7 days and month) | bookings made ÷ conversations from ads × 100 — do the messages turn into rentals? | app + Meta | higher | **9.3** (10 / 107, September) |
 | 4 | Return on ads | revenue ÷ ad spend in ₼ (1 $ = 1.70 ₼); all clients come from Instagram | app + Meta | higher | **4.7 ₼ per 1 ₼** (1630 / 343.55) |
 
+Diagnostics under KPI 1 (why the price is what it is): **price per 1000 views** (before $1.50, lower is better) and
+**messages per 1000 views** (before 0.91, higher is better). Cost per message = price per 1000 views ÷ messages per 1000 views.
+
 Split by role (KPI 1 and 2, last 7 whole days): the **main** ad vs the **second** ad (trial / runner-up / the owner's
 second post), using the role each ad had on each day (`ads/roles`). Baseline Aug–Sep — main = the ad with the biggest
 spend that day: $1.61 and 5.75 a day; second = the other ads: $2.75 and 0.75 a day (12 days with 2+ ads).

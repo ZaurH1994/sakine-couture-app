@@ -7,7 +7,7 @@
 import { graph } from "./meta.mjs";
 import { AD_ACCOUNT, conv } from "./ads.mjs";
 import { addDays, loadLatest } from "./telegram.mjs";
-import { BASELINE, NEW_SINCE, BASELINE_SEP_CONVERSATIONS, BASELINE_ROLES } from "./history.mjs";
+import { BASELINE, NEW_SINCE, BASELINE_SEP_CONVERSATIONS, BASELINE_ROLES, BASELINE_VIEWS } from "./history.mjs";
 import { botStore } from "./telegram.mjs";
 
 const AZN = 1.7;
@@ -44,9 +44,9 @@ export async function roleSplit(context, since, until) {
 }
 
 async function ads(since, until) {
-  const j = await graph(`${AD_ACCOUNT}/insights`, { fields: "spend,actions", time_range: JSON.stringify({ since, until }) });
+  const j = await graph(`${AD_ACCOUNT}/insights`, { fields: "spend,impressions,actions", time_range: JSON.stringify({ since, until }) });
   const r = (j.data && j.data[0]) || {};
-  return { spend: num(r.spend), conv: conv(r) };
+  return { spend: num(r.spend), conv: conv(r), views: num(r.impressions) };
 }
 // a booking counts on the day it was MADE (the app's ids start with the creation time); entries typed in afterwards
 // for rentals that had already happened are left out
@@ -86,6 +86,11 @@ export async function kpis(context, today) {
     roas: { m: am.spend ? bm.revenue / (am.spend * AZN) : null, base: B.roas,
       costPerBooking: bm.n ? am.spend * AZN / bm.n : null, baseCostPerBooking: B.costPerBooking },
     spend: { y: ay.spend, w: aw.spend, m: am.spend },
+    // the two parts of the cost per message: price of 1000 views × how many of 1000 viewers write
+    views: {
+      cpm: { y: ay.views ? 1000 * ay.spend / ay.views : null, m: am.views ? 1000 * am.spend / am.views : null, base: 1000 * BASELINE.spendUsd / BASELINE_VIEWS.impressions },
+      rate: { y: ay.views ? 1000 * ay.conv / ay.views : null, m: am.views ? 1000 * am.conv / am.views : null, base: 1000 * BASELINE.conversations / BASELINE_VIEWS.impressions },
+    },
     counts: { w: awc.conv, wDays: wdFull || 0 },
     roles: rs ? { main: { ...rs.main, base: BR.main }, second: { ...rs.second, base: BR.second } } : null,
     // KPI 3 (daily): bookings per 100 conversations — do the messages turn into rentals? (7 days and month, rolling)
@@ -110,6 +115,8 @@ export function kpiText(k) {
     // the number of messages next to their price, always against the average before (6.0 a day with ads)
     `   Сообщений: вчера <b>${k.perDay.y}</b> (в среднем было ${k.perDay.base.toFixed(1)})${pct(k.perDay.y, k.perDay.base, false)}`
       + ` · за ${k.counts.wDays} дн <b>${k.counts.w}</b> (было бы ${Math.round(k.perDay.base * k.counts.wDays)})${pct(k.counts.w, k.perDay.base * k.counts.wDays, false)}`,
+    `   🔎 Из чего цена: 1000 показов — вчера ${usd(k.views.cpm.y)} · месяц <b>${usd(k.views.cpm.m)}</b> (было ${usd(k.views.cpm.base)})${pct(k.views.cpm.m, k.views.cpm.base, true)}`
+      + ` · сообщений на 1000 показов — вчера ${k.views.rate.y == null ? "—" : k.views.rate.y.toFixed(2)} · месяц <b>${k.views.rate.m == null ? "—" : k.views.rate.m.toFixed(2)}</b> (было ${k.views.rate.base.toFixed(2)})${pct(k.views.rate.m, k.views.rate.base, false)}`,
     `2️⃣ Переписок в день: вчера ${k.perDay.y} · 7 дн ${k.perDay.w == null ? "—" : k.perDay.w.toFixed(1)} · месяц <b>${k.perDay.m == null ? "—" : k.perDay.m.toFixed(1)}</b> — было ${k.perDay.base.toFixed(1)} (в дни с рекламой)${pct(k.perDay.m, k.perDay.base, false)} · расход в день ${k.perDay.spendPerDay == null ? "—" : "$" + k.perDay.spendPerDay.toFixed(2)} — было $${(BASELINE.spendUsd / BASELINE.days).toFixed(2)}`,
     ...(k.roles ? [
       // messages per day depend on how much money the ad got that day, so the fair comparison is also shown:
