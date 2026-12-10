@@ -73,6 +73,10 @@ export function bakuDay(d = new Date()) {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Baku", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
 }
 
+// Records typed in by hand: the app's own automatic ad-spend expenses ({ auto: true }) do not count.
+export const ownRecordCount = (records) =>
+  recordCount(records) - (Array.isArray(records && records.expenses) ? records.expenses.filter((e) => e && e.auto).length : 0);
+
 export async function listKeys(st, prefix) {
   const { blobs } = await st.list({ prefix });
   return blobs.map((b) => b.key);

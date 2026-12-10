@@ -2721,6 +2721,9 @@ const Cloud = (() => {
   }
   const totalRecords = s => ['dresses','bookings','expenses','payments','fittings','clients']
     .reduce((n, k) => n + (Array.isArray(s[k]) ? s[k].length : 0), 0);
+  /* записи, которые внесли руками: авто-расходы на рекламу (их приложение создаёт само) не считаются —
+     иначе новый телефон с одними авто-расходами затёр бы облако вместо того, чтобы предложить восстановление */
+  const ownRecords = s => totalRecords(s) - (Array.isArray(s.expenses) ? s.expenses.filter(e => e && e.auto).length : 0);
 
   /* отложенный запуск: не мешаем работе, собираем несколько сохранений в одно */
   function mark(delay){
@@ -2744,7 +2747,7 @@ const Cloud = (() => {
     running = true; again = false;
     try{
       const records = JSON.stringify(S);
-      if(totalRecords(S) === 0) return setState('paused', 'На телефоне нет данных — облако не трогаем.');
+      if(ownRecords(S) === 0) return setState('paused', 'На телефоне нет данных — облако не трогаем.');
       const photos = {};
       for(const k of Object.keys(PH).sort()) photos[k] = await photoHash(k, PH[k]);
       const fp = await sha(records + '\n' + JSON.stringify(photos));
@@ -2875,7 +2878,7 @@ const Cloud = (() => {
     const L = r.json && r.json.latest;
     toast('Облако подключено', 2500);
     openSettings();
-    if(L && totalRecords(S) === 0 && confirm('В облаке есть копия от ' + new Date(L.savedAt).toLocaleString('ru-RU') +
+    if(L && ownRecords(S) === 0 && confirm('В облаке есть копия от ' + new Date(L.savedAt).toLocaleString('ru-RU') +
        ', а на этом телефоне пусто. Восстановить её сейчас?')) return restore();
     mark(300);
   }
